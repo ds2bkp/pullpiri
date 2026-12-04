@@ -14,7 +14,7 @@ Network QoS reads Model priorities and download deadlines, chooses allocation
 targets, and applies per-flow limits through the Linux kernel. These are control
 targets, not guarantees of actual throughput or packet latency.
 
-The Simulator example (separate follow-up PR) compares
+The [Simulator example](../../examples/QoSNetworkSimulator/README.md) compares
 **four Model types**: emergency location, video call, video streaming and map
 download. Enabling all four deploys 16 sender/receiver Models across Original and
 QoS branches, plus one externally created wireless Simulator Pod. Four is the
@@ -165,7 +165,7 @@ compliance and safety certification are not guaranteed.
 
 ## Further Reading
 
-- Simulator walkthrough (separate follow-up PR): installation, running the example and reading its dashboard.
+- [Simulator walkthrough](../../examples/QoSNetworkSimulator/README.md): installation, running the example and reading its dashboard.
 
 ## Deployment Considerations
 

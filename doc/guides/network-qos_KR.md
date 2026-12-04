@@ -15,7 +15,7 @@ SPDX-License-Identifier: Apache-2.0
 커널의 흐름별 속도 제한으로 적용합니다. Model의 실제 처리량이나 패킷 지연을 보장하는
 기능은 아니므로 목표 할당과 실제 수신량을 함께 확인해야 합니다.
 
-Simulator 예제 (separate follow-up PR)는 긴급 위치 정보,
+[Simulator 예제](../../examples/QoSNetworkSimulator/README_KR.md)는 긴급 위치 정보,
 영상 통화, 영상 스트리밍, 지도 다운로드의 **4가지 Model 유형**을 비교합니다. 4가지 Model 유형을 모두
 선택하면 Pullpiri는 QoS 수신 Model 4개를 WAN Network에 배포하고, 비교용
 송신·Original 워커와 무선 Simulator는 SimulatorControl가 직접 실행합니다. 4가지 Model 유형은 예제의 구성일 뿐 제품이 지원하는
@@ -163,7 +163,7 @@ Deadline은 완료 기한을 목표로 대역폭을 조정하지만 **기한내�
 
 ## 더 알아보기
 
-- Simulator 사용법 (separate follow-up PR): 설치부터 실행과 화면 확인까지 안내합니다.
+- [Simulator 사용법](../../examples/QoSNetworkSimulator/README_KR.md): 설치부터 실행과 화면 확인까지 안내합니다.
 
 ## Deployment Considerations
 
