@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Submitted YAML
 
-[한국어](YAML_VIEW_KR.md)
+[한국어](YAML_VIEW_KO.md)
 
 ## Open a Request
 

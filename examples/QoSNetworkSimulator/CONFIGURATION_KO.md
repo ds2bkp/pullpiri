@@ -10,7 +10,7 @@ SPDX-License-Identifier: Apache-2.0
 이 실험은 4가지 Model 유형을 Original과 QoS 두 비교군에서 동시에
 실행합니다. 각 Model에는 데이터를 보내는 Source와 받는 Receiver가 있습니다.
 Original에는 Model별 QoS를 등록하지 않고, Managed의 수신 Model에만 QoS를 등록합니다.
-기본 이름·등급·송신량은 [개요](README_KR.md)의 4가지 Model 유형 표를 참고하세요.
+기본 이름·등급·송신량은 [개요](README_KO.md)의 4가지 Model 유형 표를 참고하세요.
 
 ```mermaid
 flowchart LR
@@ -90,7 +90,7 @@ Playback을 높이면 사용할 실제 시간이 짧아질 뿐 TCP 전송 속도
 5. **Internal / Trace**는 수집된 실제 호출 경계 로그를 보여 줍니다. 회색이거나
    이벤트가 없다는 것만으로 서비스 장애를 단정하지 마세요.
 6. **전송 YAML**에서는 요청 원문, 접수 결과와 manifest 재구성 정보를 구분합니다.
-   자세한 판독 방법은 [YAML 조회](YAML_VIEW_KR.md)를 참고하세요.
+   자세한 판독 방법은 [YAML 조회](YAML_VIEW_KO.md)를 참고하세요.
 
 Pause/Resume은 실험 시계를 제어합니다. 조건을 바꾸어 비교하려면 Stop/Reset 후
 Idle을 확인하고 CONFIG에서 다음 조건을 저장하세요. 페이지를 새로고침하면 CONFIG가
@@ -114,7 +114,7 @@ UI 시간은 종료 시각에서 상한 처리될 수 있으므로 정확한 완
 ## 6. 검증과 안전 범위
 
 단위/UI 테스트는 설정과 렌더링을 확인하며 실제 TCP 완료 검증과는 다릅니다.
-테스트 명령과 설치 조건은 [설치 안내](INSTALL_RUN_KR.md)에 있습니다.
+테스트 명령과 설치 조건은 [설치 안내](INSTALL_RUN_KO.md)에 있습니다.
 실제 트래픽은 Web에서 1x로 실행해 확인합니다.
 
 커널 설정의 `verified`는 읽어 본 설정이 계획과 일치한다는 뜻이지 처리량 보장이

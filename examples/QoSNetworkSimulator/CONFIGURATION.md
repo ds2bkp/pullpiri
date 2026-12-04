@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Simulator configuration
 
-[한국어 화면 안내](CONFIGURATION_KR.md)
+[한국어 화면 안내](CONFIGURATION_KO.md)
 
 This example runs four Model types: emergency location updates, a video call,
 video streaming and a map download. Each has a sender and receiver in both an

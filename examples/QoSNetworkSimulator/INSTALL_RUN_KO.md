@@ -176,7 +176,7 @@ PULLPIRI_RECEIVER_DIR=/run/pullpiri-qos/network node server.js
 
 CONFIG는 페이지 메모리에 있으므로 새로고침하면 기본값으로 돌아갈 수 있습니다.
 접속 주소 파일 `config/web.conf`는 별도로 디스크에 유지됩니다.
-각 설정의 뜻과 그래프 판독 예시는 [화면과 CONFIG 사용법](CONFIGURATION_KR.md)을
+각 설정의 뜻과 그래프 판독 예시는 [화면과 CONFIG 사용법](CONFIGURATION_KO.md)을
 참고하세요. 특히 할당 목표, 실제 RX, API 접수와 워커 준비 상태를 구분해야 합니다.
 
 ## 7. 동작과 제약

@@ -65,15 +65,15 @@ Web은 제품 QoS를 설명하고 비교하기 위한 Simulator이며 실제 서
 ![Model QoS와 무선 용량 및 주행 조건을 지정하는 CONFIG](docs/images/configuration.png)
 
 배포할 Model, QoS 등급, 송신 상한, 선택적 Min, 다운로드 크기와 무선·주행 조건을
-지정합니다. 각 항목은 [CONFIG 사용법](CONFIGURATION_KR.md)에서 설명합니다.
+지정합니다. 각 항목은 [CONFIG 사용법](CONFIGURATION_KO.md)에서 설명합니다.
 이 화면은 Simulator 조건을 설정하는 것이며 실제 네트워크 인터페이스를 생성·배치하는 도구는 아닙니다.
 
 ## 문서 안내
 
-1. [설치 및 초기 설정](INSTALL_RUN_KR.md): 준비물, 빌드, 서비스 설정과 첫 실행 순서입니다.
-2. [화면과 CONFIG 사용법](CONFIGURATION_KR.md): 4가지 Model 유형의 설정, 비교군, 그래프를 읽는 방법입니다.
-3. [전송 YAML 조회](YAML_VIEW_KR.md): 실제 API 요청과 외부 Simulator 정보를 구분합니다.
-4. [제품 Network QoS](../../doc/guides/network-qos_KR.md): 제품 인터페이스와 지원 범위입니다.
+1. [설치 및 초기 설정](INSTALL_RUN_KO.md): 준비물, 빌드, 서비스 설정과 첫 실행 순서입니다.
+2. [화면과 CONFIG 사용법](CONFIGURATION_KO.md): 4가지 Model 유형의 설정, 비교군, 그래프를 읽는 방법입니다.
+3. [전송 YAML 조회](YAML_VIEW_KO.md): 실제 API 요청과 외부 Simulator 정보를 구분합니다.
+4. [제품 Network QoS](../../doc/guides/network-qos_KO.md): 제품 인터페이스와 지원 범위입니다.
 
 [English overview](README.md)도 제공합니다. Web 접속 주소는 `config/web.conf`에서 설정합니다.
 
