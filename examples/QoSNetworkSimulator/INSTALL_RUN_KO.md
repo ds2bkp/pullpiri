@@ -49,18 +49,19 @@ ExecStart를 해당 Python으로 수정하세요. 컨테이너 내부 워커는 
 listen_url=http://10.231.178.206:11832
 ```
 
-화면 표시뿐 아니라 실제 listen IP/port가 변경됩니다. 지정 IP가 서버에 있어야 합니다.
+이 값은 화면에 표시되는 주소만 바꾸는 것이 아니라 서버가 실제로 수신 대기하는 IP와 port를 바꿉니다.
+지정한 IP는 서버에 할당되어 있어야 합니다.
 로컬 접속만 허용하려면 활성 줄을 주석 처리하고 localhost 줄의 주석을 해제하세요.
-주석만 있는 파일의 기본값은 localhost:11832입니다. 파일이 없으면 시작 오류입니다.
-HTTP origin 한 개만 허용하며 경로, 계정정보, query, fragment, 중복 설정은 거부합니다.
+주석만 있는 파일은 기본값인 localhost:11832를 사용하고, 파일이 없으면 시작할 때 오류가 발생합니다.
+HTTP origin은 한 개만 지정할 수 있으며, 경로·계정 정보·query·fragment가 포함되었거나 설정이 중복되면 거부합니다.
 `PULLPIRI_WEB_CONFIG`로 다른 설정 파일을 지정할 수 있습니다.
-CLI `--port`는 port만 덮어쓰지만 제공 서비스에서는 사용하지 않아 파일 설정을 따릅니다.
-변경 후 Web 서비스를 재시작하세요.
+CLI의 `--port`는 port만 덮어쓰지만 제공되는 서비스에서는 이 옵션을 쓰지 않으므로 파일 설정을 따릅니다.
+설정을 바꾼 뒤에는 Web 서비스를 재시작하세요.
 
-브라우저 API/SSE는 접속한 주소와 같은 origin을 사용합니다. 내부 SimulatorControl
-50092와 QoS RPC 50093은 loopback으로 유지하며 외부 IP로 바꾸지 마세요.
-**인증/TLS 없는 관리 화면**입니다. 방화벽에서 승인된 실험 클라이언트만 11832에
-접속하도록 제한하고 인터넷에 공개하지 마세요.
+브라우저의 API/SSE 요청은 접속한 주소와 같은 origin을 사용합니다. 내부 SimulatorControl(50092)과
+QoS RPC(50093)는 loopback 주소로 유지하고 외부 IP로 바꾸지 마세요.
+이 관리 화면에는 **인증과 TLS가 없습니다**. 방화벽에서 승인된 실험 클라이언트만 11832 port에
+접속하도록 제한하고, 인터넷에는 공개하지 마세요.
 
 ## 3. 워커와 QoS Manager 빌드
 
@@ -107,8 +108,8 @@ sudo ip netns list
 `ppq-original-input`, `ppq-original`과 전용 DDS 경로 `ppq-vehicle-tx` / `ppq-vehicle-rx`입니다.
 호스트에는 Simulator용 모뎀 인터페이스 `ppq-wan-net`(10.253.2.254/24)과 그 인터페이스를 대상으로 하는 FORWARD 허용 규칙 2개가 추가됩니다. 이 인터페이스가 생성되는 Network 문서의 `wanIf`입니다. WAN bridge의 대역은 Podman이 정하므로 대역이 아니라 인터페이스 기준으로 허용합니다.
 QoS 비교군의 Model은 Pullpiri가 배포하고 QoS Manager가 WAN에 연결합니다.
-DDS 경로만 없으면 `sudo python3 "$SIM/network_lab.py" vehicle-setup`을 실행하세요.
-없을 때만 한 번 생성하세요.
+DDS 경로만 없는 경우에는 `sudo python3 "$SIM/network_lab.py" vehicle-setup`을 실행하세요.
+실험 네트워크는 없을 때 한 번만 생성합니다.
 
 ```bash
 sudo python3 "$SIM/network_lab.py" setup
@@ -116,13 +117,14 @@ sudo install -d -m 755 /run/pullpiri-qos/network
 sudo python3 "$SIM/network_lab.py" status
 ```
 
-`setup`은 기존 실험 namespace가 있으면 거부합니다. 프로세스가 실행 중인 namespace를
-삭제하지 마세요. 호스트 관리 NIC가 아닌 격리된 실험 장치만 구성합니다.
-`/run`은 재부팅 후 유지되지 않으므로 실행 전에 namespace/telemetry 디렉토리를 다시
+`setup`은 실험 namespace가 이미 있으면 실행을 거부합니다. 프로세스가 동작 중인 namespace는
+삭제하지 마세요. `setup`은 호스트의 관리용 NIC는 건드리지 않고 격리된 실험용 장치만 구성합니다.
+`/run`은 재부팅하면 초기화되므로, 실행 전에 namespace와 telemetry 디렉토리를 다시
 준비해야 합니다. `systemd/30-runtime-pods.conf`를 실제 NodeAgent 서비스의 drop-in에
-적용할 때는 허용 목록을 확인하고 유지보수 시간에만 재시작하세요.
+적용할 때는 허용 목록을 확인하고, 유지보수 시간에만 서비스를 재시작하세요.
 
-QoS Manager는 직접 만들지 않은 root qdisc를 자동으로 지우지 않습니다. 전용 인터페이스를 사용하고 기존 큐와의 충돌 여부를 확인하세요. 커스텀 커널 모듈은 필요하지 않습니다.
+QoS Manager는 직접 만들지 않은 root qdisc를 자동으로 삭제하지 않습니다. 전용 인터페이스를 사용하고
+기존 큐와 충돌하지 않는지 확인하세요. 커스텀 커널 모듈은 필요하지 않습니다.
 
 ## 5. 서비스 설치와 기동
 
@@ -145,11 +147,11 @@ curl -fsS http://127.0.0.1:50092/state
 curl -fsS http://10.231.178.206:11832/api/state
 ```
 
-설치 스크립트는 자신의 위치를 기준으로 경로를 만들며, 시스템 서비스인 SimulatorControl과
+설치 스크립트는 스크립트 자신의 위치를 기준으로 경로를 정하며, 시스템 서비스인 SimulatorControl과
 사용자 서비스인 Web만 설치합니다. QoS Manager, NodeAgent, 네트워크는 설치하지 않습니다.
-다른 호스트에서는 설치된 unit의 Python 경로를 검토하세요.
-로그아웃 후에도 Web을 유지하려면 관리자가 사용자 linger를 설정할 수 있습니다.
-이 설정이 재부팅 후 namespace까지 생성하지는 않습니다. 제어기를 중복 실행하지 마세요.
+다른 호스트에서는 설치된 unit의 Python 경로가 맞는지 확인하세요.
+로그아웃 후에도 Web을 유지하려면 관리자가 사용자 linger를 설정하면 됩니다.
+다만 이 설정이 재부팅 후 namespace까지 다시 만들어 주지는 않습니다. SimulatorControl을 중복 실행하지 마세요.
 
 터미널에서 직접 실행해 확인하려면 사용자 Web 서비스를 먼저 멈춘 뒤 실행합니다.
 
@@ -217,5 +219,5 @@ sudo tc -s qdisc show dev "$(sudo podman network inspect pullpiri-wan-ppq-wan-ne
 - QoS client 없음: 빌드하거나 절대 경로 `PULLPIRI_QOS_CLIENT`를 지정합니다.
 - 워커 준비 실패: artifact 기록, NodeAgent 로그, 이미지, namespace allowlist를 확인합니다.
   artifact HTTP accepted만으로 준비 완료라고 판단하지 마세요.
-- 브라우저 자동 테스트에는 별도 Playwright 설치가 필요합니다. 생성 캡처,
-  실험 커널 패치는 포함하지 않습니다.
+- 브라우저 자동 테스트를 실행하려면 Playwright를 별도로 설치해야 합니다. 테스트로 생성한 캡처 이미지와
+  실험용 커널 패치는 이 저장소에 포함되어 있지 않습니다.

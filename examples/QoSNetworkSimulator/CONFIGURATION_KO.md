@@ -26,14 +26,14 @@ flowchart LR
     Counters --> UI[Web 그래프 / 다운로드 진행률]
 ```
 
-위 숫자는 4가지 Model 유형을 모두 선택했을 때의 값입니다. 선택한 Model 유형이 $N$가지라면
-송수신 워커는 $4N$개이고, 이 중 Pullpiri에 배포되는 Model은 $N$개입니다. 외부 Simulator Pod 3개(무선 1, DDS 2)를
-더한 워커는 $4N+3$개입니다. Simulator 정보가 YAML 형태로 보이더라도 Pullpiri API에 제출된 Model은 아닙니다.
+위 개수는 4가지 Model 유형을 모두 선택했을 때의 값입니다. 선택한 Model 유형이 $N$개이면
+송수신 워커는 $4N$개이고, 이 중 Pullpiri에 배포되는 Model은 $N$개입니다. 여기에 외부 Simulator Pod 3개(무선 1개, DDS 2개)를
+더하면 전체 워커는 $4N+3$개입니다. Simulator 정보가 YAML 형태로 보이더라도 Pullpiri API에 제출된 Model은 아닙니다.
 
 데이터는 `Source → 무선 용량·손실 제한 → Model별 QoS 제한 → Receiver` 순서로
-이동합니다. 무선 환경과 워커 생성은 예제의 책임이고, QoS Model들의 배분 판단은
-Rust로 구현된 제품 QoS Manager의 책임입니다. Web이 별도 배분 알고리즘으로
-할당값을 만들어내지 않습니다.
+이동합니다. 무선 환경과 워커 생성은 예제가 담당하고, QoS Model 사이의 대역폭 배분은
+Rust로 구현된 제품 QoS Manager가 담당합니다. Web은 자체 알고리즘으로 할당값을
+계산하지 않습니다.
 
 ## 2. CONFIG의 Model 설정
 
@@ -57,25 +57,25 @@ Model 카드 아래의 **Traffic Generator** 상자에는 Model마다 카드가 
 
 | 화면 항목 | 의미와 사용 방법 |
 |---|---|
-| Protocol | `TCP` 또는 `UDP`입니다. QoS는 Model IP로 구분하므로 둘 다 제어됩니다. UDP 송신 쪽은 스스로 속도를 줄이지 않습니다. QoS 한도를 넘는 패킷은 버려지고, 그만큼 수신량이 줄어듭니다. |
+| Protocol | `TCP` 또는 `UDP`입니다. QoS는 Model IP로 구분하므로 둘 다 제어됩니다. UDP rate adaptation을 끄면 송신 쪽이 스스로 속도를 줄이지 않으므로, QoS 한도를 넘는 패킷은 버려지고 그만큼 수신량이 줄어듭니다. |
 | TCP Congestion | BBR, CUBIC, Reno 중에서 고릅니다. Protocol이 UDP이면 선택할 수 없습니다. |
 | UDP rate adaptation | UDP에서만 쓰며 기본값은 켜짐입니다. 수신 쪽이 100 ms마다 손실률을 알려 주고, 송신 쪽이 속도를 낮추었다가 손실이 없으면 다시 올립니다. 최대 속도를 넘지 않으며, QUIC나 RTP 영상 같은 실제 UDP 서비스의 동작을 따릅니다. 끄면 손실을 무시하고 고정 속도로 보냅니다. |
 | Sender max rate (Mbps) / Vehicle max TX rate (Mbps) | Download는 Sender가, Upload는 차량이 보낼 수 있는 최대 속도입니다. TCP에서는 송신 속도의 상한이고, UDP에서는 애플리케이션이 보내는 비트레이트입니다. QoS 수신 Model의 `targetBandwidthMbps`에도 전달됩니다. 반드시 이 속도를 받아야 한다는 뜻은 아니며, Receiver에서 보장되는 속도도 아닙니다. |
 
-Downlink QoS는 무선 구간을 지난 뒤에서 트래픽을 제한하므로, 패킷이 버려지면 송신 쪽이 속도를 낮춘다는 전제에 기대습니다.
-TCP는 스스로 그렇게 합니다. 손실에 반응하지 않는 UDP 송신(속도 조절 끄기)은 좋은 무선 링크를 계속 가득 채워
-실제로 Emergency와 Realtime을 포함한 모든 등급의 Model이 못 받게 되며, QoS로도 보호할 수 없습니다.
+Downlink QoS는 무선 구간을 지난 뒤의 트래픽을 제한하므로, 패킷이 버려지면 송신 쪽이 속도를 낮춘다는 전제가 필요합니다.
+TCP는 스스로 그렇게 동작합니다. 반면 손실에 반응하지 않는 UDP 송신(속도 조절 끄기)은 양호한 무선 링크를 계속 가득 채워
+Emergency와 Realtime을 포함한 모든 등급의 Model이 데이터를 제대로 받지 못하게 만들 수 있으며, QoS로도 이를 막을 수 없습니다.
 
-Deadline Model은 TCP만 쓸 수 있습니다. UDP는 다시 보내 주지 않아서 목표 크기를 끝까지
-못 채울 수 있기 때문입니다. Deadline에 UDP를 고르면 CONFIG에서 저장되지 않습니다.
-이 항목이 없는 예전 설정은 TCP, BBR로 읽습니다. 배포하지 않는 Model의 카드는 흐리게 보입니다.
+Deadline Model은 TCP만 사용할 수 있습니다. UDP는 유실된 데이터를 다시 보내지 않아
+목표 크기를 끝까지 채우지 못할 수 있기 때문입니다. Deadline Model에 UDP를 선택하면 CONFIG가 저장되지 않습니다.
+이 항목이 없는 이전 설정은 TCP, BBR로 간주합니다. 배포하지 않는 Model의 카드는 흐리게 표시됩니다.
 
-창이 작으면 CONFIG 창 안에서 세로로 스크롤됩니다. 화면이 충분히 크면 스크롤 없이 모두 보입니다.
+창이 작으면 CONFIG 창 안에서 세로로 스크롤되고, 화면이 충분히 크면 스크롤 없이 모두 보입니다.
 
-기본 MAP 크기는 500 MB이고 송신 상한은 80 Mbps입니다. 이는 80 Mbps를 항상
-예약한다는 뜻이 아닙니다. 예를 들어 500 MB가 남고 시간이 250초라면 손실을
-무시한 필요 속도는 16 Mbps입니다. 실제 전달 효율이 낮으면 필요 수요를 보정하지만,
-상위 등급 처리 후 남은 용량과 승인 상한을 넘겨 배분할 수는 없습니다.
+기본 지도(MAP) 크기는 500 MB이고 송신 상한은 80 Mbps입니다. 이 값이 80 Mbps를 항상
+예약한다는 뜻은 아닙니다. 예를 들어 500 MB가 남고 기한까지 250초가 남았다면, 손실을
+고려하지 않은 필요 속도는 16 Mbps입니다. 실제 전달 효율이 낮으면 필요 수요를 보정하지만,
+상위 등급을 처리하고 남은 용량이나 승인된 상한을 넘겨서 배분할 수는 없습니다.
 
 ## 3. 무선 환경과 주행 설정
 

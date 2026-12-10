@@ -22,21 +22,22 @@ CONFIG에는 다음 4가지 Model 유형이 있으며 기본적으로 모두 Dep
 | `VideoStream` | 영상 스트리밍 트래픽 | BestEffort | 30 Mbps | 0 MB: 연속 전송 |
 | `ADMapDownload` | 도착 전 지도 다운로드 | Deadline | 80 Mbps | 500 MB |
 
-여기서 **Model 유형 4가지**와 **배포되는 Model 수**는 다릅니다. Model 유형 하나당
-Original과 QoS 비교군에 송신·수신 워커가 각각 필요합니다. 4가지 유형을 모두 켜면
-`4가지 Model 유형 × 2개 비교군 × 송신/수신 2개 = 16개` 워커가 필요합니다.
-이 중 Pullpiri에 배포를 요청(artifact API)하는 것은 QoS 비교군의 Model 4개뿐이고
-(Download는 수신 Model, Upload는 송신 Model), 나머지 12개는 SimulatorControl이 직접 만듭니다.
-외부 Simulator Pod 3개(무선 Simulator 1개, DDS Publisher·Receiver 2개)도 직접 만들기 때문에
-실험 워커는 총 19개입니다.
-DDS Simulator는 가상 차량의 속도와 목적지 도착 예정시간(ETA)을 실험망과 분리된 전용 DDS 경로
+**Model 유형 수**와 **Pullpiri에 배포되는 Model 수**는 다릅니다. Model 유형마다
+Original과 QoS 비교군에 송신 워커와 수신 워커가 하나씩 필요하므로, 4가지 유형을 모두 켜면
+`4가지 Model 유형 × 2개 비교군 × 송신/수신 2개 = 16개`의 워커가 만들어집니다.
+이 중 Pullpiri에 배포를 요청(artifact API)하는 것은 QoS 비교군의 Model 4개뿐입니다
+(Download는 수신 Model, Upload는 송신 Model). 나머지 12개는 SimulatorControl이 직접 만듭니다.
+외부 Simulator Pod 3개(무선 Simulator 1개, DDS Publisher·Receiver 2개)도 직접 만들므로
+실험 워커는 모두 19개입니다.
+DDS Simulator는 가상 차량의 속도와 목적지 도착 예상 시간(ETA)을 실험망과 분리된 전용 DDS 경로
 (`10.254.0.0/30`)로 보내며, Pullpiri는 수신한 ETA를 Deadline의 남은 시간으로 사용합니다.
-Deploy를 일부 해제하면 선택한 Model 유형 수에 따라 Model 수도 줄어듭니다.
+Deploy를 일부 해제하면 선택한 Model 유형 수에 비례해 Model 수도 줄어듭니다.
 
-CONFIG에는 Model마다 **Traffic Generator** 카드가 있습니다. Protocol(TCP/UDP), TCP 혼잡 제어
-(BBR, CUBIC, Reno), 송신 최대 속도를 정합니다. UDP 송신은 수신 쪽 손실 보고에 맞춰 속도를 조절합니다
-(UDP rate adaptation, 기본 켜짐). 실제 UDP 서비스와 같은 동작이며, 끄면 손실을 무시하고
-무선 링크를 계속 채워 QoS로도 보호할 수 없습니다. 생성기는 `traffic_gen.py`입니다.
+CONFIG에는 Model마다 **Traffic Generator** 카드가 있습니다. 여기서 Protocol(TCP/UDP),
+TCP 혼잡 제어(BBR, CUBIC, Reno), 송신 최대 속도를 정합니다. UDP 송신은 수신 쪽이 알려 준
+손실률에 맞춰 속도를 조절하며(UDP rate adaptation, 기본값 켜짐), 실제 UDP 서비스와 같은 방식입니다.
+이 기능을 끄면 손실을 무시하고 무선 링크를 계속 가득 채우므로 QoS로도 다른 Model을 보호할 수 없습니다.
+트래픽 생성기는 `traffic_gen.py`입니다.
 
 ## 무엇을 비교하나요?
 
@@ -51,8 +52,8 @@ CONFIG에는 Model마다 **Traffic Generator** 카드가 있습니다. Protocol(
 계산합니다. 화면의 할당 목표와 실제 수신 속도는 손실·재전송 때문에 다를 수 있습니다.
 
 **Deadline은 부하 분산(Load Balancing)용 Priority입니다.** 지도처럼 큰 다운로드를 받는 동안
-현재 무선 대역폭에서 서비스 중인 다른 Model의 대역폭을 최대한 지키도록, 기한까지 필요한
-속도(`남은 크기 ÷ 남은 시간`)만 받고 남는 용량이 있을 때만 앞당겨 받습니다.
+현재 무선 대역폭으로 서비스 중인 다른 Model의 대역폭을 최대한 지키기 위해, 기한 안에 끝내는 데
+필요한 속도(`남은 크기 ÷ 남은 시간`)만 받습니다. 남는 용량이 있을 때만 그보다 빨리 받습니다.
 
 ## Simulator 화면
 
@@ -86,7 +87,7 @@ Web은 제품 QoS를 설명하고 비교하기 위한 Simulator이며 실제 서
 
 ## 실험 전 알아둘 제한
 
-표준 커널의 PRIO 분류와 흐름별 TBF 속도 제한을 사용하며 커널 패치는 필요하지 않습니다.
-할당이 0이어도 TCP를 유지하도록 1,000 bytes/s(8 kbit/s)의 하한을 두므로 완전한 차단은 아닙니다.
-ACK를 따로 주입하거나 수신 Model의 읽기를 멈추는 방식으로 그래프를 만들지 않습니다.
-인증 없는 HTTP 관리 화면이므로 접근 통제된 실험망에서만 사용하세요.
+표준 커널의 PRIO 분류와 흐름별 TBF 속도 제한을 사용하므로 커널 패치가 필요하지 않습니다.
+할당이 0이어도 TCP 연결을 유지할 수 있도록 1,000 bytes/s(8 kbit/s)의 하한을 두므로 완전한 차단은 아닙니다.
+그래프를 만들기 위해 ACK를 따로 주입하거나 수신 Model의 읽기를 중단하는 방식은 쓰지 않습니다.
+이 관리 화면은 인증 없는 HTTP로 제공되므로 접근이 통제된 실험망에서만 사용하세요.
