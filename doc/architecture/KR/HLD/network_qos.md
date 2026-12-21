@@ -32,6 +32,7 @@ flowchart LR
 
 - Downlink: WAN bridge의 HTB + Model별 fq_codel 리프. 목적지 Model WAN IP를 bridge egress의 eBPF 프로그램으로 분류합니다.
 - Uplink: 모뎀 인터페이스의 HTB + fq_codel. 출발지 NAT 전에 분류하며, bridge ingress의 eBPF 프로그램이 출발지 Model WAN IP로 패킷에 mark를 달고 모뎀 egress의 eBPF 프로그램이 mark로 HTB class를 고릅니다.
+- 대여: Model class는 배분된 속도를 보장하고, 쓰지 않는 보장 대역폭은 적응형 제어기(유지 시간, 안전 여유, 즉시 회수)가 커널 class 카운터만 보고 하위 class에 빌려 줍니다. 자세한 내용은 네트워크 QoS 가이드를 보세요.
 - 노드당 `wanIf` 하나: Wi-Fi와 5G처럼 링크가 여럿이면 배포 환경이 bridge 등 하나의 인터페이스로 묶고, 모뎀은 묶음 전체의 합산 용량을 보고합니다.
 
 ## 커널 제어

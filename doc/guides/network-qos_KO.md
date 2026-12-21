@@ -338,11 +338,54 @@ spec:
 - eBPF 분류기는 Ethernet + IPv4만 분류하며, 그 외 패킷은 기본 class로 갑니다.
 - Podman API v4 libpod(CNI)를 가정합니다. Netavark 기반 호스트는 확인하지 못했습니다.
 
-## 스케줄러 측정 결과 (초안)
+## 적응형 대역폭 대여
 
-각 방식을 한 번씩만 측정했습니다. veth 쌍에서 `tc`와 UDP 발신기로 예산 30 Mbit(Emergency 7, Realtime 15이며 25 전송,
-BestEffort 3이며 10 전송)를 구성했고, class는 eBPF 분류기가 아니라 `SO_PRIORITY`로 골랐습니다.
-단계 A는 Emergency가 쉬는 구간이고, 단계 B는 Emergency가 7 Mbit를 보내는 구간입니다.
+HTB는 다른 class가 쓰지 않는 대역폭을 `ceil`까지 빌려 쓸 수 있게 합니다. Downlink에서는 HTB 큐가 실제 병목 뒤에 있어,
+상위 class가 무선 손실 때문에 느려진 것과 단순히 쉬는 것을 HTB가 구분하지 못합니다. 그래서 Model class의 `ceil`을
+항상 열어 두지 않고 QoS Manager(`borrowing.rs`)가 동적으로 정합니다.
+
+- 다른 class가 일정 유지 시간 동안 쓰지 않은 보장 대역폭에서 안전 여유를 뤓 만큼만 QoS 등급 순서대로 빌려 줍니다.
+- 보장 속도에 도달하거나 큐가 쌓이거나 drop이 나는 class는 유지 시간이 다시 지날 때까지 빌려 주지 않습니다.
+- 대여량은 주기마다 한 단계씩 늘리고, 상위 class가 다시 바쁜 즉시 회수합니다. 용량이 10 % 넘게 줄면 모든 class를
+  `ceil = rate`에서 다시 시작합니다.
+- 정책 상한: 선언한 `targetBandwidthMbps`에 패킷 오버헤드 6 %를 더한 값(커널 rate는 헤더를 포함하므로)이며,
+  목표가 없으면 전체 예산입니다. Deadline은 마감에 필요한 속도(`control_mbps` + 6 %)까지만 빌리고 완료하면 바닥값만 갖습니다.
+- 신호는 커널 class 카운터(bytes, backlog, drops)뿐이며 애플리케이션 관측 보고는 필요 없습니다.
+
+| | Downlink | Uplink |
+|---|---:|---:|
+| 유지 시간 | 5초 | 1초 |
+| 안전 여유 | 예산의 10 % | 2 % |
+| 250 ms당 단계 | 2.5 % | 10 % |
+
+이 값은 초기 추정치이며 측정으로 조정하지 않았습니다. 상태는 정책의 `borrowing`(`state`, `poolKbit`, `borrowedKbit`)로
+보고하며, 이전의 `workConserving` 필드는 없어졌습니다.
+
+## 측정 결과 (초안)
+
+### 서버에서 시뮬레이터로 실행 (각 1회)
+
+무선 용량 30 Mbit, PER 0 %, 요구 Emergency 7, Realtime 15, BestEffort 30(보장 7 / 15 / 7~8)입니다.
+Emergency 송신을 약 35초 멈추었다가 재개했고, class 카운터는 1초마다 읽었습니다.
+
+| | Downlink | Uplink |
+|---|---:|---:|
+| 모두 활동: Emergency / Realtime / BestEffort (Mbit) | 7.0 / 14.7 / 7.9 | 7.0 / 14.7 / 6.9 |
+| 모두 활동: 합계 | 29.6 | 28.6 |
+| Emergency 유휴: Emergency / Realtime / BestEffort | 0.0 / 15.7 / 11.0 | 0.0 / 15.6 / 12.3 |
+| Emergency 유휴: 합계 | 26.7 | 27.9 |
+| 빌려 준 용량 (풀 한도) | 4.15 (4.0) Mbit | 6.4 (6.4) Mbit |
+| Emergency가 쉬고 나서 처음 빌려 준 시점 | 4초 | 1초 |
+| Emergency가 6.3 Mbit로 복귀하고 대여가 0으로 돌아온 시간 | 1초 | 1초 |
+
+1초 값은 샘플링 해상도입니다. Realtime은 정책 상한(15.9 Mbit)를 넘지 않았습니다.
+남는 유휴 대역폭은 커널의 한계가 아니라 안전 여유입니다.
+
+### veth 쌍에서 정적 HTB (각 1회, 적응형 제어기 이전)
+
+`tc`와 UDP 발신기로 예산 30 Mbit(Emergency 7, Realtime 15이며 25 전송, BestEffort 3이며 10 전송)를 구성했고, class는
+eBPF 분류기가 아니라 `SO_PRIORITY`로 골랐으며 `ceil`을 열어 둔 상태입니다. 단계 A는 Emergency가 쉬는 구간, 단계 B는 7 Mbit를
+보내는 구간입니다.
 
 | 항목 | PRIO + TBF (이전) | HTB + fq_codel |
 |---|---:|---:|
@@ -350,9 +393,9 @@ BestEffort 3이며 10 전송)를 구성했고, class는 eBPF 분류기가 아니
 | 단계 B 전체 처리량 | 24.15 Mbit | 28.94 Mbit |
 | 단계 B Emergency class RTT (p50 / p99) | 147 / 251 ms | 1.2 / 1.6 ms |
 | BestEffort class RTT (p50) | 1000 ms (probe 전부 타임아웃) | 3.0 ~ 3.3 ms |
-| Emergency가 6.3 Mbit에 도달하는 시간 | 0.1초 | 0.1초 |
 
-이 빌드를 실행한 호스트에서 Downlink bridge와 Uplink 모뎀 인터페이스 모두 HTB + fq_codel 적용을 확인했습니다
-(`scheduler: htb-fq_codel`, `classifier: ebpf-model-wan-ip`, attach `tcx`). Downlink에서는 Deadline class의 borrowed 통계를
-확인했습니다. Uplink의 borrowed 카운터와 eBPF 경로를 거친 RTT는 측정하지 못했고, 벤치마크의 100 ms 단위 때문에
-회수 시간은 그보다 세밀하게 구분하지 못합니다.
+### 확인하지 못한 것
+
+무선 손실(TCP Backoff)은 재현하지 못했으므로 안전 여유와 유지 시간은 손실 환경에서 검증하지 못했습니다.
+Deadline과 여러 class의 동시 차용은 서버에서 실행하지 않았고, eBPF 경로를 거친 RTT도 측정하지 못했으며,
+반복 측정은 하지 않았습니다. 시뮬레이터 수신측은 실행마다 4G/5G 용량 값 하나를 씁니다.

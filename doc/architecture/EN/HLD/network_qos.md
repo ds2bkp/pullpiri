@@ -32,6 +32,7 @@ flowchart LR
 
 - Downlink: HTB + per-Model fq_codel leaves on the WAN bridge, classified by destination Model WAN IP in an eBPF program on the bridge egress.
 - Uplink: HTB + fq_codel on the modem interface, classified before source NAT: an eBPF program on the bridge ingress marks the packet by source Model WAN IP and a second one on the modem egress selects the HTB class from the mark.
+- Borrowing: each Model class guarantees its allocated rate; idle guaranteed capacity is lent to lower classes by an adaptive controller (hold time, safety margin, immediate reclaim) that reads only the kernel class counters. See the network QoS guide.
 - One `wanIf` per node: several links (for example Wi-Fi and 5G) are bundled by the deployment behind one interface such as a bridge, and the modem reports the total capacity of the bundle.
 
 ## Kernel control

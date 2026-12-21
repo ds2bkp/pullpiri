@@ -4,6 +4,7 @@
 */
 //! Blocking rtnetlink client replacing the `tc` (qdisc/class) and `ip route` (nsenter) child processes.
 //! Requests carry the same kernel attributes as the CLI, but no process is forked or executed.
+use crate::borrowing::ClassStat;
 use netlink_packet_core::{
     DefaultNla, NetlinkMessage, NetlinkPayload, Nla, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
     NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
@@ -24,8 +25,13 @@ const TCA_HTB_RATE64: u16 = 6;
 const TCA_HTB_CEIL64: u16 = 7;
 const HTB_VERSION: u32 = 3;
 const HTB_RATE2QUANTUM: u32 = 10;
-// Burst buffer of a class: at least two full frames, or 10 ms of its rate.
+// Burst buffer of a class: its rate over `HTB_BURST_MS` milliseconds, but at least two full frames.
+const HTB_BURST_MS: u64 = 5;
 const HTB_BURST_MIN_BYTES: u64 = 3000;
+// Explicit DRR quantum: rate / r2q bounded to one MTU .. 60 kB, so the kernel does not warn about a
+// quantum that is too small (8 kbit/s floors) or too big (fast links).
+const HTB_QUANTUM_MIN: u64 = 1500;
+const HTB_QUANTUM_MAX: u64 = 60_000;
 pub(crate) const HTB_DEFAULT_MINOR: u16 = 0x10;
 pub(crate) const HTB_PARENT_MINOR: u16 = 0x20;
 const LINKLAYER_ETHERNET: u8 = 1;
@@ -235,7 +241,7 @@ fn nested(value: &[u8]) -> Vec<(u16, &[u8])> {
 }
 
 /// HTB class (rate, ceil, prio) as reported by the kernel; rates are bytes per second.
-fn htb_class_parms(attributes: &[TcAttribute]) -> Option<(u64, u64, u32)> {
+fn htb_class_params(attributes: &[TcAttribute]) -> Option<(u64, u64, u32)> {
     let raw = raw_options(attributes);
     let word = |v: &[u8], at: usize| -> Option<u32> {
         Some(u32::from_ne_bytes(v.get(at..at + 4)?.try_into().ok()?))
@@ -333,6 +339,11 @@ pub(crate) fn htb_root(dev: &str, major: u16, replace: bool) -> Result<(), Strin
     )
 }
 
+/// DRR quantum (bytes) of a class running at `rate` bytes/s.
+pub(crate) fn htb_quantum(rate: u64) -> u32 {
+    (rate / u64::from(HTB_RATE2QUANTUM)).clamp(HTB_QUANTUM_MIN, HTB_QUANTUM_MAX) as u32
+}
+
 /// Encode `htb rate <kbit>kbit ceil <kbit>kbit prio <n>` (rates in bytes/s = kbit * 125).
 pub(crate) fn htb_options(rate_kbit: u64, ceil_kbit: u64, prio: u32) -> Vec<TcOption> {
     let rate = rate_kbit * 125;
@@ -347,7 +358,7 @@ pub(crate) fn htb_options(rate_kbit: u64, ceil_kbit: u64, prio: u32) -> Vec<TcOp
     };
     // Kernel buffers are in psched ticks of 64 ns: time to send one burst at the class rate.
     let ticks = |r: u64| {
-        let burst = (r / 100).max(HTB_BURST_MIN_BYTES);
+        let burst = (r * HTB_BURST_MS / 1000).max(HTB_BURST_MIN_BYTES);
         (u128::from(burst) * 1_000_000_000 / u128::from(r.max(1)) / 64).min(u128::from(u32::MAX))
             as u32
     };
@@ -355,7 +366,7 @@ pub(crate) fn htb_options(rate_kbit: u64, ceil_kbit: u64, prio: u32) -> Vec<TcOp
     parms.extend(spec(ceil));
     parms.extend(ticks(rate).to_ne_bytes()); // buffer
     parms.extend(ticks(ceil).to_ne_bytes()); // cbuffer
-    parms.extend(0u32.to_ne_bytes()); // quantum: kernel derives it from r2q
+    parms.extend(htb_quantum(rate).to_ne_bytes());
     parms.extend(0u32.to_ne_bytes()); // level
     parms.extend(prio.to_ne_bytes());
     let mut options = vec![TcOption::Other(DefaultNla::new(TCA_HTB_PARMS, parms))];
@@ -411,18 +422,26 @@ pub(crate) fn del_class(dev: &str, parent: &str, classid: &str) -> Result<(), St
     Netlink::open()?.class_del(ifindex(dev)?, parse_handle(parent)?, parse_handle(classid)?)
 }
 
-/// Classes of the device: `classId` (`7a:1`), `parent`, `rate`/`ceil` (bytes/s) and `prio`.
+/// HTB classes of the device: `classId` (`7a:1`), `parent`, `rate`/`ceil` (bytes/s) and `prio`.
+/// Leaf qdiscs such as fq_codel expose internal classes of their own; those are not returned.
 pub(crate) fn class_json(dev: &str) -> Result<Vec<Value>, String> {
     let index = ifindex(dev)?;
     let mut nl = Netlink::open()?;
     Ok(nl
         .class_dump(index)?
         .into_iter()
+        .filter(|c| kind(&c.attributes) == "htb")
         .map(|c| {
             let h = c.header.handle;
             let p = c.header.parent;
-            let mut v = json!({"classId":format!("{:x}:{:x}", h.major, h.minor),"parent":format!("{:x}:{:x}", p.major, p.minor)});
-            if let Some((rate, ceil, prio)) = htb_class_parms(&c.attributes) {
+            // A class directly below the qdisc reports TC_H_ROOT as its parent (`tc` prints `root`).
+            let parent = if p == TcHandle::ROOT {
+                "root".to_string()
+            } else {
+                format!("{:x}:{:x}", p.major, p.minor)
+            };
+            let mut v = json!({"classId":format!("{:x}:{:x}", h.major, h.minor),"parent":parent});
+            if let Some((rate, ceil, prio)) = htb_class_params(&c.attributes) {
                 v["rate"] = json!(rate);
                 v["ceil"] = json!(ceil);
                 v["prio"] = json!(prio);
@@ -468,25 +487,50 @@ pub(crate) fn del_qdisc(dev: &str, parent: &str, handle: &str) -> Result<(), Str
     Netlink::open()?.qdisc_del(ifindex(dev)?, parent, parse_handle(handle)?)
 }
 
-/// Sent bytes per class, keyed like `tc -s class show` (`7a:1`).
-pub(crate) fn class_bytes(dev: &str) -> Result<BTreeMap<String, u64>, String> {
+/// Kernel counters per HTB class, keyed like `tc -s class show` (`7a:1`).
+pub(crate) fn class_stats(dev: &str) -> Result<BTreeMap<String, ClassStat>, String> {
     let index = ifindex(dev)?;
     let mut nl = Netlink::open()?;
     let mut out = BTreeMap::new();
     for c in nl.class_dump(index)? {
-        let bytes = c.attributes.iter().find_map(|a| match a {
-            TcAttribute::Stats2(list) => list.iter().find_map(|s| match s {
-                TcStats2::Basic(b) => Some(b.bytes),
-                _ => None,
-            }),
-            _ => None,
-        });
-        if let Some(bytes) = bytes {
+        if kind(&c.attributes) != "htb" {
+            continue;
+        }
+        let mut stat = ClassStat::default();
+        let mut seen = false;
+        for a in &c.attributes {
+            if let TcAttribute::Stats2(list) = a {
+                for s in list {
+                    match s {
+                        TcStats2::Basic(b) => {
+                            stat.bytes = b.bytes;
+                            seen = true;
+                        }
+                        TcStats2::Queue(q) => {
+                            stat.backlog = u64::from(q.backlog);
+                            stat.drops = u64::from(q.drops);
+                            stat.overlimits = u64::from(q.overlimits);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if seen {
             let h = c.header.handle;
-            out.insert(format!("{:x}:{:x}", h.major, h.minor), bytes);
+            out.insert(format!("{:x}:{:x}", h.major, h.minor), stat);
         }
     }
     Ok(out)
+}
+
+/// Sent bytes per HTB class.
+#[cfg(test)]
+pub(crate) fn class_bytes(dev: &str) -> Result<BTreeMap<String, u64>, String> {
+    Ok(class_stats(dev)?
+        .into_iter()
+        .map(|(k, v)| (k, v.bytes))
+        .collect())
 }
 
 fn default_routes(nl: &mut Netlink) -> Result<Vec<(RouteMessage, Option<Ipv4Addr>)>, String> {
@@ -576,10 +620,10 @@ mod tests {
         assert!(parse_handle("zz").is_err());
     }
 
-    #[test]
-    fn htb_class_is_read_back_from_encoded_options() {
+    // Encode the options like the kernel reports them (TCA_OPTIONS payload of nested NLAs) and decode them again.
+    fn roundtrip(rate_kbit: u64, ceil_kbit: u64, prio: u32) -> Option<(u64, u64, u32)> {
         let mut payload = Vec::new();
-        for o in htb_options(8000, 16000, 2) {
+        for o in htb_options(rate_kbit, ceil_kbit, prio) {
             if let TcOption::Other(n) = o {
                 let mut v = vec![0u8; n.value_len()];
                 n.emit_value(&mut v);
@@ -594,18 +638,50 @@ mod tests {
         let attributes = vec![TcAttribute::Options(vec![TcOption::Other(
             DefaultNla::new(2, payload),
         )])];
+        htb_class_params(&attributes)
+    }
+
+    #[test]
+    fn htb_class_is_read_back_from_encoded_options() {
+        assert_eq!(roundtrip(8000, 16000, 2), Some((1_000_000, 2_000_000, 2)));
+        // ceil never drops below rate
+        assert_eq!(roundtrip(8000, 1, 0), Some((1_000_000, 1_000_000, 0)));
+    }
+
+    #[test]
+    fn rates_around_the_32_bit_limit_use_rate64_and_ceil64() {
+        // u32::MAX bytes/s = 34_359_738 kbit/s: below it the 32-bit field carries the value, above it RATE64/CEIL64.
+        let below = 34_359_000;
+        let above = 40_000_000;
+        assert_eq!(htb_options(below, below, 0).len(), 1);
+        assert_eq!(htb_options(above, above, 0).len(), 3);
+        assert_eq!(htb_options(below, above, 0).len(), 2);
         assert_eq!(
-            htb_class_parms(&attributes),
-            Some((1_000_000, 2_000_000, 2))
+            roundtrip(below, below, 1),
+            Some((below * 125, below * 125, 1))
+        );
+        assert_eq!(
+            roundtrip(above, above, 1),
+            Some((above * 125, above * 125, 1))
+        );
+        assert_eq!(
+            roundtrip(below, above, 3),
+            Some((below * 125, above * 125, 3))
+        );
+        // 40 and 50 Gbit/s
+        assert_eq!(
+            roundtrip(50_000_000, 50_000_000, 0),
+            Some((6_250_000_000, 6_250_000_000, 0))
         );
     }
 
     #[test]
-    fn rates_above_32_bits_use_rate64_and_ceil_never_drops_below_rate() {
-        assert_eq!(htb_options(40_000_000, 40_000_000, 0).len(), 3);
-        assert_eq!(htb_options(8, 8, 0).len(), 1);
-        let attributes = vec![TcAttribute::Options(htb_options(8000, 1, 0))];
-        let _ = attributes;
+    fn quantum_is_bounded_to_one_mtu_and_sixty_kilobytes() {
+        assert_eq!(htb_quantum(1_000), 1_500); // 8 kbit/s floor: kernel would compute 100 B
+        assert_eq!(htb_quantum(15_000), 1_500);
+        assert_eq!(htb_quantum(500_000), 50_000);
+        assert_eq!(htb_quantum(875_000), 60_000);
+        assert_eq!(htb_quantum(6_250_000_000), 60_000); // 50 Gbit/s
     }
 
     // Needs CAP_NET_ADMIN: run with `unshare -Urn cargo test -p qosnetworkmanager -- --ignored`.
@@ -625,13 +701,29 @@ mod tests {
         assert_eq!(c["rate"], 2_000_000);
         assert_eq!(c["ceil"], 4_000_000);
         assert_eq!(c["prio"], 1);
+        assert_eq!(c["parent"], "7a:20");
+        // The class below the qdisc is reported with parent `root`, which the readback must accept.
+        let top = classes.iter().find(|c| c["classId"] == "7a:20").unwrap();
+        assert_eq!(top["parent"], "root");
         let q = qdisc_json(dev).unwrap();
         assert!(q
             .iter()
             .any(|q| q["parent"] == "7a:1" && q["kind"] == "fq_codel"));
-        assert!(class_bytes(dev).unwrap().contains_key("7a:1"));
-        del_qdisc(dev, "7a:1", "100:").unwrap();
+        assert!(q
+            .iter()
+            .any(|q| q["parent"] == "7a:1" && q["handle"] == "100:"));
+        // fq_codel exposes classes of its own; only the HTB classes are returned.
+        assert!(classes
+            .iter()
+            .all(|c| c["classId"].as_str().unwrap().starts_with("7a:")));
+        let stats = class_stats(dev).unwrap();
+        assert!(stats.contains_key("7a:1") && class_bytes(dev).unwrap().contains_key("7a:1"));
+        // Removing the class releases its leaf qdisc in the kernel.
         del_class(dev, "7a:20", "7a:1").unwrap();
+        assert!(!qdisc_json(dev)
+            .unwrap()
+            .iter()
+            .any(|q| q["parent"] == "7a:1"));
         del_qdisc(dev, "root", "7a:").unwrap();
         assert!(!has_htb_root(dev, 0x7a).unwrap());
     }

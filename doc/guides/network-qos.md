@@ -347,11 +347,53 @@ spec:
 - The eBPF classifier handles Ethernet + IPv4 only; other packets fall to the default class.
 - Podman API v4 libpod is assumed (CNI). Netavark-based hosts are not verified.
 
-## Scheduler measurements (draft)
+## Adaptive borrowing
 
-Single runs, not repeated. The benchmark used `tc` and a UDP sender on a veth pair with a 30 Mbit budget
-(Emergency 7, Realtime 15 offering 25, BestEffort 3 offering 10); classes were selected through `SO_PRIORITY`,
-not through the eBPF classifier. Emergency is idle in phase A and sends 7 Mbit in phase B.
+HTB lets a class borrow capacity that other classes leave unused, up to its `ceil`. On Downlink the HTB queue sits behind
+the real bottleneck: when a higher class slows down because of radio loss, HTB cannot tell that from idleness. The
+`ceil` of each Model class is therefore set dynamically by the QoS Manager (`borrowing.rs`) instead of being left open.
+
+- Only guaranteed capacity that other classes leave unused for a hold time is lent, minus a safety margin, in QoS level order.
+- A guaranteed class that reaches its rate, is backlogged or drops lends nothing until the hold time has passed again.
+- Lending grows one step per interval; it is withdrawn at once when the higher class is busy again, and a capacity drop of
+  more than 10 % restarts every class at `ceil = rate`.
+- Policy caps: the declared `targetBandwidthMbps` plus 6 % packet overhead (the kernel rate counts headers), or the whole budget
+  without a target. Deadline may borrow only the rate its deadline needs (`control_mbps` + 6 %) and keeps just its floor once complete.
+- The signals are the kernel class counters (bytes, backlog, drops); application observations are not required.
+
+| | Downlink | Uplink |
+|---|---:|---:|
+| Hold time | 5 s | 1 s |
+| Safety margin | 10 % of the budget | 2 % |
+| Step per 250 ms | 2.5 % | 10 % |
+
+These values are initial estimates, not tuned by measurement. The state is reported as `borrowing` (`state`, `poolKbit`,
+`borrowedKbit`) in the policy; the former `workConserving` field no longer exists.
+
+## Measurements (draft)
+
+### Server run through the simulator (single run each)
+
+Wireless capacity 30 Mbit, PER 0 %, Emergency 7, Realtime 15, BestEffort 30 requested (guaranteed 7 / 15 / 7-8).
+The Emergency sender was paused for about 35 s and then resumed; class counters were read every second.
+
+| | Downlink | Uplink |
+|---|---:|---:|
+| All active: Emergency / Realtime / BestEffort (Mbit) | 7.0 / 14.7 / 7.9 | 7.0 / 14.7 / 6.9 |
+| All active: total | 29.6 | 28.6 |
+| Emergency idle: Emergency / Realtime / BestEffort | 0.0 / 15.7 / 11.0 | 0.0 / 15.6 / 12.3 |
+| Emergency idle: total | 26.7 | 27.9 |
+| Lent capacity (pool limit) | 4.15 (4.0) Mbit | 6.4 (6.4) Mbit |
+| First lending after Emergency went idle | 4 s | 1 s |
+| Emergency back to 6.3 Mbit and lending returned to 0 | 1 s | 1 s |
+
+The 1 s values are the sampling resolution. Realtime never exceeded its policy cap (15.9 Mbit).
+The remaining idle capacity is the safety margin, not a limit of the kernel.
+
+### Static HTB on a veth pair (single run, before the adaptive controller)
+
+`tc` and a UDP sender, 30 Mbit budget (Emergency 7, Realtime 15 offering 25, BestEffort 3 offering 10), classes selected
+through `SO_PRIORITY` (not through the eBPF classifier), `ceil` left open. Emergency is idle in phase A and sends 7 Mbit in phase B.
 
 | Item | PRIO + TBF (before) | HTB + fq_codel |
 |---|---:|---:|
@@ -359,9 +401,9 @@ not through the eBPF classifier. Emergency is idle in phase A and sends 7 Mbit i
 | Phase B total throughput | 24.15 Mbit | 28.94 Mbit |
 | Emergency class RTT, phase B (p50 / p99) | 147 / 251 ms | 1.2 / 1.6 ms |
 | BestEffort class RTT (p50) | 1000 ms (all probes timed out) | 3.0 - 3.3 ms |
-| Emergency time to reach 6.3 Mbit | 0.1 s | 0.1 s |
 
-On a host running this build, HTB + fq_codel was verified on the Downlink bridge and on the Uplink modem interface
-(`scheduler: htb-fq_codel`, `classifier: ebpf-model-wan-ip`, attach `tcx`). On Downlink the Deadline class showed
-borrowed traffic. Borrowed counters were not read on Uplink, and RTT was not measured through the eBPF path.
-The 100 ms bin of the benchmark limits the reclaim-time resolution.
+### Not verified
+
+Wireless loss (TCP back-off) was not reproduced, so the safety margin and hold time are not validated against it.
+Deadline and several classes borrowing at once were not run on the server, RTT was not measured through the eBPF path,
+and no run was repeated. The simulator receivers use one 4G/5G capacity value per run.
