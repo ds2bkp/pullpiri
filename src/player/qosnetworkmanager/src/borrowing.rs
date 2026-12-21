@@ -27,12 +27,18 @@ use std::time::{Duration, Instant};
 /// Classes below this rate (kbit/s) are preempted floors: they have nothing to lend.
 const GUARANTEED_MIN_KBIT: u64 = 16;
 /// Usage above the guaranteed rate (kbit/s) that still counts as actively borrowing.
-const ACTIVE_BORROW_KBIT: f64 = 50.0;
+/// Kept below 100 kbit/s so a recovering adaptive flow (e.g. 0.1 Mbps UDP) is not dropped back to 8 kbit/s.
+const ACTIVE_BORROW_KBIT: f64 = 25.0;
 /// A ceiling change smaller than this share of the budget (and 100 kbit/s) is not written to the kernel.
 const CHANGE_PERCENT: u64 = 3;
 const CHANGE_MIN_KBIT: u64 = 100;
 /// Instantaneous usage (percent of the rate) that reclaims at once. Experimental value, tune with measurements.
 const FAST_RECLAIM_PERCENT: f64 = 70.0;
+/// Budget drop (percent) treated as a severe regime change (e.g. 5G -> 4G handover) that resets borrowing.
+/// Smaller within-radio fluctuations (e.g. 5G 97 -> 80 Mbps) scale existing ceilings smoothly instead of resetting.
+const SEVERE_DROP_PERCENT: u64 = 35;
+/// Usage share (percent of current ceil) that triggers the next headroom ramp step before hitting drops.
+const HEADROOM_RAMP_PERCENT: f64 = 75.0;
 
 /// Kernel counters of one HTB class (`tc -s class`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,6 +129,7 @@ pub(crate) struct Controller {
     tracks: BTreeMap<String, Track>,
     budget_kbit: u64,
     last_sample: Option<Instant>,
+    traffic_seen: bool,
     pool_kbit: u64,
     borrowed_kbit: u64,
 }
@@ -135,6 +142,7 @@ impl Controller {
             tracks: BTreeMap::new(),
             budget_kbit: 0,
             last_sample: None,
+            traffic_seen: false,
             pool_kbit: 0,
             borrowed_kbit: 0,
         }
@@ -143,7 +151,8 @@ impl Controller {
     /// Install the classes of a new kernel plan. Known classes keep their state; new ones start protected.
     pub(crate) fn plan(&mut self, now: Instant, budget_kbit: u64, infos: Vec<ClassInfo>) {
         let hold_until = now + self.tuning.hungry_hold;
-        let reset = self.budget_kbit > 0 && budget_kbit * 10 < self.budget_kbit * 9;
+        let reset = self.budget_kbit > 0
+            && budget_kbit * 100 < self.budget_kbit * (100 - SEVERE_DROP_PERCENT);
         let mut tracks = BTreeMap::new();
         // State follows the model, not the slot: slots are compacted when models come and go.
         let mut old: Vec<(String, Track)> = std::mem::take(&mut self.tracks).into_iter().collect();
@@ -159,6 +168,14 @@ impl Controller {
                         t.ceil_kbit = info.rate_kbit;
                         t.applied_kbit = 0;
                         t.hungry_until = hold_until;
+                    } else if self.budget_kbit > 0
+                        && budget_kbit < self.budget_kbit
+                        && t.ceil_kbit > info.rate_kbit
+                    {
+                        // Within-radio jitter (e.g. 5G 97 -> 80 Mbps): scale ceiling down proportionally
+                        // instead of snapping to the 8 kbit/s floor and wiping out hold timers.
+                        t.ceil_kbit = (u128::from(t.ceil_kbit) * u128::from(budget_kbit)
+                            / u128::from(self.budget_kbit)) as u64;
                     }
                     t.ceil_kbit = t
                         .ceil_kbit
@@ -274,6 +291,7 @@ impl Controller {
 
         // 1) Measure usage and hunger of every class.
         let mut limited: BTreeMap<String, bool> = BTreeMap::new();
+        let mut active_borrow: BTreeMap<String, bool> = BTreeMap::new();
         // Highest-priority guaranteed class that dropped packets in this sample.
         let mut drop_rank: Option<u8> = None;
         for info in &self.infos {
@@ -289,6 +307,9 @@ impl Controller {
             t.bytes = Some(stat.bytes);
             t.drops = stat.drops;
             let backlogged = stat.backlog > 0 || dropped;
+            if !self.traffic_seen && (inst >= ACTIVE_BORROW_KBIT || backlogged) {
+                self.traffic_seen = true;
+            }
             if info.guaranteed() && dropped {
                 drop_rank = Some(drop_rank.map_or(info.rank, |r| r.min(info.rank)));
             }
@@ -299,9 +320,28 @@ impl Controller {
             {
                 t.hungry_until = now + self.tuning.hungry_hold;
             }
-            let at_ceiling =
-                t.ceil_kbit > info.rate_kbit && t.usage_kbit >= 0.95 * t.ceil_kbit as f64;
+            let headroom_kbit = HEADROOM_RAMP_PERCENT / 100.0 * t.ceil_kbit as f64;
+            let at_ceiling = t.ceil_kbit > info.rate_kbit
+                && (t.usage_kbit >= headroom_kbit || inst >= headroom_kbit);
             limited.insert(info.class.clone(), backlogged || at_ceiling);
+            let floor_active = info.rate_kbit as f64 + ACTIVE_BORROW_KBIT;
+            active_borrow.insert(
+                info.class.clone(),
+                t.usage_kbit > floor_active || inst > floor_active,
+            );
+        }
+
+        // Before any flow starts transmitting (e.g. startup barrier), keep guaranteed classes held so
+        // pre-traffic silence does not open borrowing on the first active tick.
+        if !self.traffic_seen {
+            let hold_until = now + self.tuning.hungry_hold;
+            for info in &self.infos {
+                if info.guaranteed() {
+                    if let Some(t) = self.tracks.get_mut(&info.class) {
+                        t.hungry_until = hold_until;
+                    }
+                }
+            }
         }
 
         // 2) Pool: guaranteed capacity that calm classes leave unused, minus the safety margin.
@@ -332,12 +372,13 @@ impl Controller {
             let cap_extra = info.cap_kbit.saturating_sub(info.rate_kbit);
             let cur_extra = t.ceil_kbit.saturating_sub(info.rate_kbit);
             let wants_more = limited.get(&info.class).copied().unwrap_or(false);
+            let is_borrowing = active_borrow.get(&info.class).copied().unwrap_or(false);
             // A higher class dropped packets: lower classes give their borrowed capacity back.
             let want = if drop_rank.is_some_and(|r| info.rank > r) {
                 0
             } else if wants_more {
                 cur_extra + step
-            } else if t.usage_kbit > info.rate_kbit as f64 + ACTIVE_BORROW_KBIT {
+            } else if is_borrowing {
                 cur_extra
             } else {
                 0
@@ -824,5 +865,128 @@ mod tests {
         c.mark_applied(&first.class, first.ceil_kbit + 1);
         c.commit();
         assert!(c.pending_changes().is_empty());
+    }
+
+    #[test]
+    fn within_radio_jitter_scales_ceiling_without_resetting_hold() {
+        let t0 = Instant::now();
+        let mut c = Controller::new(Direction::Downlink);
+        // 5G 97 Mbps: Deadline allocated 75M but using only 4M (calm), BestEffort at 8 kbit/s floor.
+        let plan_at = |dl: u64| {
+            vec![
+                info("7a:1", 0, 7_000, 7_420),
+                info("7a:2", 1, 15_000, 15_900),
+                info("7a:3", 2, dl, dl),
+                info("7a:4", 3, 8, 31_800),
+            ]
+        };
+        c.plan(t0, 97_000, plan_at(75_000));
+        let mut total = [0u64; 4];
+        run(
+            &mut c,
+            t0,
+            &mut total,
+            0.0,
+            10.0,
+            [7_000, 15_000, 4_000, 4_000],
+            [0, 0, 0, 100_000],
+        );
+        let before = c.ceil("7a:4").unwrap();
+        assert!(before > 2_000, "BestEffort borrowed on 5G: {before}");
+        // 5G jitter: 97 -> 80 Mbps (-17.5%) must scale smoothly, NOT snap to 8 kbit/s.
+        c.plan(t0 + Duration::from_secs(10), 80_000, plan_at(58_000));
+        let scaled = c.ceil("7a:4").unwrap();
+        assert!(
+            scaled > 1_000 && scaled < before,
+            "jitter scales ceil smoothly ({before} -> {scaled})"
+        );
+        // Severe handover: 80 -> 15 Mbps (-81%) resets back to protected 8 kbit/s floor.
+        c.plan(
+            t0 + Duration::from_secs(11),
+            15_000,
+            vec![
+                info("7a:1", 0, 7_000, 7_420),
+                info("7a:2", 1, 7_983, 15_000),
+                info("7a:3", 2, 8, 14_134),
+                info("7a:4", 3, 8, 15_000),
+            ],
+        );
+        assert_eq!(c.ceil("7a:4"), Some(8));
+    }
+
+    #[test]
+    fn startup_silence_before_traffic_does_not_open_borrowing() {
+        let (mut c, t0) = setup(Direction::Downlink);
+        let mut total = [0u64; 4];
+        // 10 s of total silence (startup barrier): must stay protected and never open pool.
+        run(
+            &mut c,
+            t0,
+            &mut total,
+            0.0,
+            10.0,
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        );
+        assert_eq!(c.state(), "protected");
+        assert_eq!(c.ceil("7a:3"), Some(8));
+        assert_eq!(c.ceil("7a:4"), Some(8));
+    }
+
+    #[test]
+    fn recovering_low_rate_flow_keeps_ceiling_and_ramps_on_headroom() {
+        let t0 = Instant::now();
+        let mut c = Controller::new(Direction::Downlink);
+        c.plan(
+            t0,
+            80_000,
+            vec![
+                info("7a:1", 0, 7_000, 7_420),
+                info("7a:2", 1, 15_000, 15_900),
+                info("7a:3", 2, 58_000, 58_000),
+                info("7a:4", 3, 8, 31_800),
+            ],
+        );
+        let mut total = [0u64; 4];
+        // First 6 s: Deadline calm at 3M, BestEffort pinned at 8 kbit/s with backlog -> opens 1 step (~2 Mbps).
+        run(
+            &mut c,
+            t0,
+            &mut total,
+            0.0,
+            6.0,
+            [7_000, 15_000, 3_000, 8],
+            [0, 0, 0, 50_000],
+        );
+        let opened = c.ceil("7a:4").unwrap();
+        assert!(opened >= 2_000, "opened first step: {opened}");
+        // Next tick: backlog drains, recovering UDP sends only 100 kbit/s -> must NOT snap back to 8 kbit/s.
+        feed(
+            &mut c,
+            t0 + Duration::from_secs_f64(6.25),
+            &mut total,
+            [7_000, 15_000, 3_000, 100],
+            [0, 0, 0, 0],
+            0.25,
+        );
+        assert_eq!(
+            c.ceil("7a:4"),
+            Some(opened),
+            "100 kbit/s recovering flow keeps its ceiling"
+        );
+        // Once it climbs to 80% of opened ceiling without backlog, headroom triggers the next ramp step.
+        let probe = (opened as f64 * 0.80) as u64;
+        feed(
+            &mut c,
+            t0 + Duration::from_secs_f64(6.50),
+            &mut total,
+            [7_000, 15_000, 3_000, probe],
+            [0, 0, 0, 0],
+            0.25,
+        );
+        assert!(
+            c.ceil("7a:4").unwrap() > opened,
+            "headroom ramps ceiling before hitting drops"
+        );
     }
 }

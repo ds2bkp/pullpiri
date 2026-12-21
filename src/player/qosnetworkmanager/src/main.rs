@@ -297,7 +297,18 @@ impl Lane {
             // Light path: change only the ceilings that moved. If it fails, the full plan is applied and
             // read back again, which also repairs a half-applied state.
             match tc::apply_ceil_updates(&r) {
-                Ok(_) => self.snapshot["policy"]["borrowing"] = borrowing::summary(r.device()),
+                Ok(_) => {
+                    self.snapshot["policy"]["borrowing"] = borrowing::summary(r.device());
+                    if let Some(allocs) = self.snapshot["policy"]["allocations"].as_array_mut() {
+                        for a in allocs {
+                            if let Some(cid) = a["classId"].as_str() {
+                                if let Some(ceil) = borrowing::ceil(r.device(), cid) {
+                                    a["kernelCeilMbps"] = json!(ceil as f64 / 1000.0);
+                                }
+                            }
+                        }
+                    }
+                }
                 Err(e) => {
                     println!("QoS ceil update failed, applying the full plan: {e}");
                     self.snapshot["policy"] = apply(
