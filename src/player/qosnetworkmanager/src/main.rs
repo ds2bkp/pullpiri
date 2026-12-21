@@ -54,7 +54,7 @@ impl ModelRegistration {
             Direction::Uplink => &self.network.wan_if,
         }
     }
-    /// PRIO qdisc major handle per direction.
+    /// HTB qdisc major handle per direction.
     pub(crate) fn handle(&self) -> &'static str {
         match self.direction {
             Direction::Downlink => "7a",
@@ -127,7 +127,7 @@ impl Lane {
         let (d, h) = (old.device().to_string(), old.handle());
         tc::authorize(&old)?;
         let major = u16::from_str_radix(h, 16).map_err(|e| e.to_string())?;
-        if !netlink::has_prio_root(&d, major)? {
+        if !netlink::has_htb_root(&d, major)? {
             return Err("Owned queue disappeared; refusing destructive cleanup".into());
         }
         let slots = level_slots(&next, &self.slots)?;
@@ -163,12 +163,13 @@ impl Lane {
                 &self.feedback,
                 Some(budget),
             )?;
-            let queues: Vec<Value> = netlink::qdisc_json(&d)?;
-            // Bands are compacted by level; the last previously used band becomes free.
+            let classes: Vec<Value> = netlink::class_json(&d)?;
+            // Slots are compacted by level; the last previously used class becomes free.
             let freed = next.len();
             let class = format!("{h}:{:x}", freed + 1);
-            if queues.iter().any(|q| q["parent"] == class) {
+            if classes.iter().any(|c| c["classId"] == class) {
                 netlink::del_qdisc(&d, &class, &format!("{:x}:", 0x100 + freed))?;
+                netlink::del_class(&d, &format!("{h}:{:x}", netlink::HTB_PARENT_MINOR), &class)?;
             }
             plan
         };

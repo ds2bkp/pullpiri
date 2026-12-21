@@ -19,7 +19,7 @@ targets, not guarantees of actual throughput or packet latency.
 ## How It Works
 
 - Model / Package → ActionController QoS validation → workload launch → `RegisterModel` → node-local QoS Manager
-- Model observations → `ReportObservations` → required-rate calculation → allocation → Linux PRIO / per-flow TBF on the WAN bridge, Model WAN IP eBPF classifier
+- Model observations → `ReportObservations` → required-rate calculation → allocation → Linux HTB / per-Model fq_codel on the WAN bridge, Model WAN IP eBPF classifier
 - Termination → `RemoveModel` → flow removal; final registration removal → root cleanup
 - External responsibilities: existing network topology, offered-load/progress reporting, optional capacity provider
 
@@ -70,7 +70,7 @@ spec:
       downlink: {targetBandwidthMbps: 80, downloadTargetBytes: 500000000}
       uplink: {targetBandwidthMbps: 20, uploadTargetBytes: 500000000}
   ```
-  Downlink is shaped on the WAN bridge (destination = Model WAN IP). Uplink is shaped on the `wanIf` interface; because the modem path applies source NAT, packets are classified before NAT by eBPF programs (source = Model WAN IP; an ingress program marks the packet and the modem egress program selects the band).
+  Downlink is shaped on the WAN bridge (destination = Model WAN IP). Uplink is shaped on the `wanIf` interface; because the modem path applies source NAT, packets are classified before NAT by eBPF programs (source = Model WAN IP; an ingress program marks the packet and the modem egress program selects the HTB class).
 - `wanQoS` is declared on the `kind: Network` that the Model references through `resources.network`, so the workload (Model) and the resource it uses stay separate and `resources.network` remains the plain name string it always was. `wanQoS` sets the level and bandwidth inside the WAN; when omitted the Model is registered as BestEffort. `networkType: wan` marks a WAN Network; `wanQoS` on a Network without it is rejected. Non-WAN Networks (e.g. `dummy`) keep the existing path without QoS.
 - The WAN link is identified by `wanIf` (the modem-side interface), not by the Network name. Because the level differs per Model, each Model references its own Network; Networks with the same `wanIf` share one Podman network (`pullpiri-wan-<wanIf>`). Podman picks a free subnet for that network and the QoS Manager reads the gateway back. A node accepts one `wanIf`, so Networks with a different `wanIf` are rejected. When the vehicle has several links (for example Wi-Fi and 5G), the deployment bundles them behind one interface, such as a bridge, and names that interface as `wanIf`; the QoS Manager only sees that one interface.
 - QoS is a deployment property, so Model YAML is unchanged.
@@ -176,7 +176,7 @@ for the next version.
 
 | Item | Requirement |
 |---|---|
-| Kernel (QoS Manager) | `CONFIG_NET_SCH_PRIO`, `CONFIG_NET_SCH_TBF` |
+| Kernel (QoS Manager) | `CONFIG_NET_SCH_HTB`, `CONFIG_NET_SCH_FQ_CODEL` |
 | eBPF classifier (default) | `CONFIG_BPF_SYSCALL`, `CAP_BPF` and `CAP_NET_ADMIN`; kernel 6.6 or later attaches through TCX, and the `cls_bpf` fallback for older kernels also needs `CONFIG_NET_SCH_INGRESS` (clsact) and `CONFIG_NET_CLS_BPF`; the image must be built with nightly and `bpf-linker` (`containers/Dockerfile` does) |
 | Fallback (no eBPF) | iproute2 5.5 or later, `CONFIG_NET_CLS_U32`, `CONFIG_NET_CLS_MATCHALL`; Uplink also needs `CONFIG_NETFILTER_XT_TARGET_CLASSIFY` and `iptables` |
 | Kernel (QoSNetworkSimulator only) | `CONFIG_NET_SCH_NETEM`; `CONFIG_TCP_CONG_BBR` when BBR is selected |
@@ -218,7 +218,7 @@ multi-node QoS routing is implemented.
 ### WAN Network and QoS Manager Deployment
 
 - Deploy the WAN definition (`wanIf`) as `kind: Network` (`networkType: wan`); no separate operator file is used.
-- The QoS Manager creates the WAN Podman network, attaches Models, and applies per-IP PRIO/TBF on the host WAN bridge. It re-checks attachments and IPs every 2 s so restarts that change IPs are followed.
+- The QoS Manager creates the WAN Podman network, attaches Models, and applies per-IP HTB classes with fq_codel on the host WAN bridge. It re-checks attachments and IPs every 2 s so restarts that change IPs are followed.
 - Shaping applies to traffic the host **routes into the WAN bridge**. Prepare the path and firewall (FORWARD accept) so packets from the modem (uplink) are routed by the host into the WAN bridge.
 - The QoS Manager talks to Podman only through an allow list (`podman_guard.rs`) that every request must pass: container/network inspection and network create/connect/disconnect. Container create/start/delete are refused, so only NodeAgent creates workloads. The allow list is enforced in code inside the Manager process, which therefore needs the Podman socket.
 
@@ -344,5 +344,24 @@ spec:
 - **One `wanIf` per node.** Several links must be bundled by the deployment (for example a bridge). How a flow is spread over the bundled links is outside the QoS Manager, and if the links differ a lot in speed the level order can be disturbed inside the bundle. Queues on a bridge or bonded device have not been verified on real hardware: the demo uses a single veth as `wanIf`.
 - A modem interface that already has a root queue is rejected unless `PULLPIRI_QOS_REPLACE_ROOT_QDISC=true` is set for the QoS Manager.
 - Only in the fallback (no eBPF classifier): host `iptables` must use the same backend (nft/legacy) as the QoS Manager image (iptables 1.8.x nft).
-- The eBPF classifier handles Ethernet + IPv4 only; other packets fall to the default band.
+- The eBPF classifier handles Ethernet + IPv4 only; other packets fall to the default class.
 - Podman API v4 libpod is assumed (CNI). Netavark-based hosts are not verified.
+
+## Scheduler measurements (draft)
+
+Single runs, not repeated. The benchmark used `tc` and a UDP sender on a veth pair with a 30 Mbit budget
+(Emergency 7, Realtime 15 offering 25, BestEffort 3 offering 10); classes were selected through `SO_PRIORITY`,
+not through the eBPF classifier. Emergency is idle in phase A and sends 7 Mbit in phase B.
+
+| Item | PRIO + TBF (before) | HTB + fq_codel |
+|---|---:|---:|
+| Phase A total throughput | 17.39 Mbit | 28.94 Mbit |
+| Phase B total throughput | 24.15 Mbit | 28.94 Mbit |
+| Emergency class RTT, phase B (p50 / p99) | 147 / 251 ms | 1.2 / 1.6 ms |
+| BestEffort class RTT (p50) | 1000 ms (all probes timed out) | 3.0 - 3.3 ms |
+| Emergency time to reach 6.3 Mbit | 0.1 s | 0.1 s |
+
+On a host running this build, HTB + fq_codel was verified on the Downlink bridge and on the Uplink modem interface
+(`scheduler: htb-fq_codel`, `classifier: ebpf-model-wan-ip`, attach `tcx`). On Downlink the Deadline class showed
+borrowed traffic. Borrowed counters were not read on Uplink, and RTT was not measured through the eBPF path.
+The 100 ms bin of the benchmark limits the reclaim-time resolution.

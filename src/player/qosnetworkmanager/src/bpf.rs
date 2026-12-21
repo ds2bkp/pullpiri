@@ -198,7 +198,7 @@ impl State {
 type Hook = (&'static str, String, TcAttachType);
 
 // Map and hooks of one lane. Downlink shapes the WAN bridge egress; Uplink marks on the bridge ingress
-// (before the modem SNAT) and sets the PRIO band on the modem egress.
+// (before the modem SNAT) and sets the HTB class on the modem egress.
 fn lane(r: &ModelRegistration) -> (&'static str, Vec<Hook>) {
     match r.direction {
         Direction::Downlink => (
@@ -314,18 +314,15 @@ mod tests {
         assert!(s.attached.is_empty());
     }
 
-    // Sends real packets through lo: the Model IP must land in its own PRIO band, others in the default band.
+    // Sends real packets through lo: the Model IP must land in its own HTB class, others in the default band.
     #[test]
     #[ignore]
     fn kernel_classifies_packets_into_the_model_band() {
-        use crate::netlink::{class_bytes, prio_root, tbf_leaf};
+        use crate::netlink::{class_bytes, htb_tree};
         let Loaded::Ready(mut s) = load() else {
             panic!("eBPF classifiers could not be loaded");
         };
-        prio_root("lo", 0x7a, false).unwrap();
-        for (class, handle) in [("7a:1", "100:"), ("7a:3", "102:"), ("7a:10", "999:")] {
-            tbf_leaf("lo", class, handle, 800_000, false).unwrap();
-        }
+        htb_tree("lo", 0x7a, &[1, 3, 0x10], 800_000).unwrap();
         s.attach("downlink_egress", "lo", TcAttachType::Egress)
             .unwrap();
         let wanted = desired(&[(Ipv4Addr::new(127, 0, 0, 2), 2)]);
@@ -371,7 +368,7 @@ mod tests {
     #[test]
     #[ignore]
     fn kernel_classifies_forwarded_uplink_packets_behind_snat() {
-        use crate::netlink::{class_bytes, prio_root, tbf_leaf};
+        use crate::netlink::{class_bytes, htb_tree};
         // Named netns live in the shared /run/netns, so remove leftovers before and after the test.
         struct Cleanup;
         impl Drop for Cleanup {
@@ -400,10 +397,7 @@ mod tests {
         let Loaded::Ready(mut s) = load() else {
             panic!("eBPF classifiers could not be loaded");
         };
-        prio_root("wan0", 0x7b, false).unwrap();
-        for (class, handle) in [("7b:1", "100:"), ("7b:3", "102:"), ("7b:10", "999:")] {
-            tbf_leaf("wan0", class, handle, 800_000, false).unwrap();
-        }
+        htb_tree("wan0", 0x7b, &[1, 3, 0x10], 800_000).unwrap();
         s.attach("uplink_ingress", "br0", TcAttachType::Ingress)
             .unwrap();
         s.attach("uplink_egress", "wan0", TcAttachType::Egress)

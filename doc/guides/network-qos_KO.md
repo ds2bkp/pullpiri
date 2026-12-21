@@ -20,7 +20,7 @@ SPDX-License-Identifier: Apache-2.0
 ## How It Works
 
 - Model / Package → ActionController QoS 검증 → 워크로드 시작 → `RegisterModel` → 노드 로컬 QoS Manager
-- Model 관측값 → `ReportObservations` → 필요 속도 계산 → 대역폭 배분 → WAN bridge의 Linux PRIO / 흐름별 TBF, Model WAN IP eBPF 분류기
+- Model 관측값 → `ReportObservations` → 필요 속도 계산 → 대역폭 배분 → WAN bridge의 Linux HTB / Model별 fq_codel, Model WAN IP eBPF 분류기
 - 종료 → `RemoveModel` → 해당 흐름 제거; 마지막 등록 해제 → 루트 큐 정리
 - 외부 책임: 기존 네트워크 구성, 원본 수요·진행량 보고자, 링크 용량 보고자(모뎀)
 
@@ -71,7 +71,7 @@ spec:
       downlink: {targetBandwidthMbps: 80, downloadTargetBytes: 500000000}
       uplink: {targetBandwidthMbps: 20, uploadTargetBytes: 500000000}
   ```
-  Downlink는 WAN bridge에서 목적지 IP(Model WAN IP)로, Uplink는 `wanIf` 인터페이스에서 제어합니다. 모뎀 경로에서 출발지 NAT가 일어나므로 Uplink는 NAT 전에 eBPF 프로그램으로 출발지 IP(Model WAN IP)를 분류합니다(ingress 프로그램이 패킷에 mark를 달고 모뎀 egress 프로그램이 band를 고릅니다).
+  Downlink는 WAN bridge에서 목적지 IP(Model WAN IP)로, Uplink는 `wanIf` 인터페이스에서 제어합니다. 모뎀 경로에서 출발지 NAT가 일어나므로 Uplink는 NAT 전에 eBPF 프로그램으로 출발지 IP(Model WAN IP)를 분류합니다(ingress 프로그램이 패킷에 mark를 달고 모뎀 egress 프로그램이 HTB class를 고릅니다).
 - `wanQoS`는 Model이 `resources.network`로 참조하는 `kind: Network`에 선언합니다. 워크로드(Model)와 그가 쓰는 리소스를 분리하기 위해서이며, `resources.network`는 기존과 같은 이름 문자열 그대로입니다. `wanQoS`는 WAN 안에서의 등급과 대역폭이고, 생략하면 BestEffort로 등록됩니다. `networkType: wan`이 WAN Network의 표시이며, 이것 없이 `wanQoS`를 적으면 거부합니다. `networkType: wan`이 아닌 Network(`dummy` 등)는 기존 경로 그대로이며 QoS를 거치지 않습니다.
 - WAN 링크는 Network 이름이 아니라 `wanIf`(모뎀 쪽 인터페이스)로 구분합니다. 등급이 Model마다 다르므로 Model마다 자기 Network를 참조하고, `wanIf`가 같은 Network들은 Podman 네트워크(`pullpiri-wan-<wanIf>`) 하나를 함께 씁니다. Podman이 비어 있는 대역을 고르고 QoS Manager가 gateway를 읽습니다. 노드는 `wanIf` 하나만 받으므로 `wanIf`가 다른 Network는 거부합니다. 차량에 Wi-Fi와 5G처럼 링크가 여럿이면, 배포 환경이 bridge 등으로 하나의 인터페이스로 묶어 그 이름을 `wanIf`로 지정합니다. QoS Manager는 그 인터페이스 하나만 봅니다.
 - QoS는 Model 자체가 아니라 배포 속성이므로 Model YAML은 변경하지 않습니다.
@@ -173,13 +173,13 @@ Slave의 인터페이스·네트워크 설정을 자동 구성하는 기능은 �
 
 | 항목 | 요구사항 |
 |---|---|
-| 커널 (QoS Manager) | `CONFIG_NET_SCH_PRIO`, `CONFIG_NET_SCH_TBF` |
+| 커널 (QoS Manager) | `CONFIG_NET_SCH_HTB`, `CONFIG_NET_SCH_FQ_CODEL` |
 | eBPF 분류기 (기본) | `CONFIG_BPF_SYSCALL`, `CAP_BPF`와 `CAP_NET_ADMIN`. 커널 6.6 이상은 TCX로 attach하고, 그보다 낮은 커널의 `cls_bpf` 대체 attach에는 `CONFIG_NET_SCH_INGRESS`(clsact)와 `CONFIG_NET_CLS_BPF`도 필요합니다. 이미지는 nightly와 `bpf-linker`로 빌드해야 함(`containers/Dockerfile`이 처리) |
 | 대체 경로 (eBPF 없음) | iproute2 5.5 이상, `CONFIG_NET_CLS_U32`, `CONFIG_NET_CLS_MATCHALL`. Uplink는 `CONFIG_NETFILTER_XT_TARGET_CLASSIFY`와 `iptables`도 필요 |
 | 커널 (QoSNetworkSimulator 전용) | `CONFIG_NET_SCH_NETEM`, BBR 선택 시 `CONFIG_TCP_CONG_BBR` |
 | IP 버전 | IPv4 전용. QoS 인터페이스의 IPv6 트래픽은 분류하지 않음 |
 
-이전 버전 iproute2에서는 TBF rate 확인이 실패하여 모든 QoS 등록이 거부됩니다.
+이전 버전 iproute2에서는 분류기 설정이 실패하여 모든 QoS 등록이 거부됩니다.
 
 ### 커널 제어 비용
 
@@ -214,7 +214,7 @@ Manager에 접근할 수 있도록 동일 호스트의 loopback을 공유하는 
 ### WAN Network와 QoS Manager 배치
 
 - WAN 정의(업링크, 대역, 게이트웨이)는 `kind: Network`(`networkType: wan`)로 배포합니다. 별도 운영자 설정 파일은 사용하지 않습니다.
-- QoS Manager는 WAN Podman 네트워크를 만들고 Model을 연결한 뒤, 호스트의 WAN bridge에서 IP별 PRIO/TBF를 적용합니다. 2초마다 연결과 IP를 다시 확인하여 재시작으로 바뀐 IP를 반영합니다.
+- QoS Manager는 WAN Podman 네트워크를 만들고 Model을 연결한 뒤, 호스트의 WAN bridge에서 IP별 HTB class와 fq_codel을 적용합니다. 2초마다 연결과 IP를 다시 확인하여 재시작으로 바뀐 IP를 반영합니다.
 - 대역폭 제어는 호스트가 **라우팅해서 WAN bridge로 넣는** 트래픽에 적용됩니다. 모뎀(업링크)에서 들어온 패킷이 호스트 라우팅을 거쳐 WAN bridge로 가도록 경로와 방화벽(FORWARD 허용)을 준비하세요.
 - QoS Manager는 Podman을 허용 목록(`podman_guard.rs`)을 거쳐서만 호출합니다. 허용하는 것은 컨테이너·네트워크 조회와 네트워크 생성·연결·해제이고, 컨테이너 생성·시작·삭제는 거부합니다. 워크로드는 NodeAgent만 만듭니다. 이 허용 목록은 Manager 프로세스 안에서 코드로 지켜지므로 Manager가 Podman 소켓을 직접 마운트해야 합니다.
 
@@ -335,5 +335,24 @@ spec:
 - **노드당 `wanIf` 하나:** 링크가 여럿이면 배포 환경이 bridge 등으로 묶어야 합니다. 묶인 링크에 흐름을 어떻게 나눌지는 QoS Manager 밖의 일이며, 링크 속도 차이가 크면 묶음 안에서 등급 순서가 흐트러질 수 있습니다. bridge나 bonding 장치에 건 큐는 실제 장비에서 확인하지 못했습니다. 데모는 veth 하나를 `wanIf`로 쓰고 있습니다.
 - 이미 root 큐가 있는 모뎀 인터페이스는 QoS Manager에 `PULLPIRI_QOS_REPLACE_ROOT_QDISC=true`를 설정하지 않으면 거부됩니다.
 - 대체 경로(eBPF 분류기 없음)에서만: 호스트 `iptables` 백엔드(nft/legacy)가 QoS Manager 이미지(iptables 1.8.x nft)와 같아야 합니다.
-- eBPF 분류기는 Ethernet + IPv4만 분류하며, 그 외 패킷은 기본 band로 갑니다.
+- eBPF 분류기는 Ethernet + IPv4만 분류하며, 그 외 패킷은 기본 class로 갑니다.
 - Podman API v4 libpod(CNI)를 가정합니다. Netavark 기반 호스트는 확인하지 못했습니다.
+
+## 스케줄러 측정 결과 (초안)
+
+각 방식을 한 번씩만 측정했습니다. veth 쌍에서 `tc`와 UDP 발신기로 예산 30 Mbit(Emergency 7, Realtime 15이며 25 전송,
+BestEffort 3이며 10 전송)를 구성했고, class는 eBPF 분류기가 아니라 `SO_PRIORITY`로 골랐습니다.
+단계 A는 Emergency가 쉬는 구간이고, 단계 B는 Emergency가 7 Mbit를 보내는 구간입니다.
+
+| 항목 | PRIO + TBF (이전) | HTB + fq_codel |
+|---|---:|---:|
+| 단계 A 전체 처리량 | 17.39 Mbit | 28.94 Mbit |
+| 단계 B 전체 처리량 | 24.15 Mbit | 28.94 Mbit |
+| 단계 B Emergency class RTT (p50 / p99) | 147 / 251 ms | 1.2 / 1.6 ms |
+| BestEffort class RTT (p50) | 1000 ms (probe 전부 타임아웃) | 3.0 ~ 3.3 ms |
+| Emergency가 6.3 Mbit에 도달하는 시간 | 0.1초 | 0.1초 |
+
+이 빌드를 실행한 호스트에서 Downlink bridge와 Uplink 모뎀 인터페이스 모두 HTB + fq_codel 적용을 확인했습니다
+(`scheduler: htb-fq_codel`, `classifier: ebpf-model-wan-ip`, attach `tcx`). Downlink에서는 Deadline class의 borrowed 통계를
+확인했습니다. Uplink의 borrowed 카운터와 eBPF 경로를 거친 RTT는 측정하지 못했고, 벤치마크의 100 ms 단위 때문에
+회수 시간은 그보다 세밀하게 구분하지 못합니다.
