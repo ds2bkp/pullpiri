@@ -12,7 +12,7 @@ use netlink_packet_core::{
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
-use netlink_packet_route::tc::{TcAttribute, TcHandle, TcMessage, TcOption, TcStats2};
+use netlink_packet_route::tc::{TcAttribute, TcHandle, TcMessage, TcOption, TcStats2, TcXstats};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{protocols::NETLINK_ROUTE, Socket};
 use serde_json::{json, Value};
@@ -487,6 +487,15 @@ pub(crate) fn del_qdisc(dev: &str, parent: &str, handle: &str) -> Result<(), Str
     Netlink::open()?.qdisc_del(ifindex(dev)?, parent, parse_handle(handle)?)
 }
 
+/// `lends` and `borrows` of a `tc_htb_xstats` blob (native endian u32 each); None when it is too short.
+fn htb_xstats(v: &[u8]) -> Option<(u64, u64)> {
+    let word = |i: usize| -> Option<u64> {
+        let b: [u8; 4] = v.get(i..i + 4)?.try_into().ok()?;
+        Some(u64::from(u32::from_ne_bytes(b)))
+    };
+    Some((word(0)?, word(4)?))
+}
+
 /// Kernel counters per HTB class, keyed like `tc -s class show` (`7a:1`).
 pub(crate) fn class_stats(dev: &str) -> Result<BTreeMap<String, ClassStat>, String> {
     let index = ifindex(dev)?;
@@ -499,6 +508,13 @@ pub(crate) fn class_stats(dev: &str) -> Result<BTreeMap<String, ClassStat>, Stri
         let mut stat = ClassStat::default();
         let mut seen = false;
         for a in &c.attributes {
+            // struct tc_htb_xstats { u32 lends; u32 borrows; u32 giants; s32 tokens; s32 ctokens; }
+            if let TcAttribute::Xstats(TcXstats::Other(v)) = a {
+                if let Some((lends, borrows)) = htb_xstats(v) {
+                    stat.lended = lends;
+                    stat.borrowed = borrows;
+                }
+            }
             if let TcAttribute::Stats2(list) = a {
                 for s in list {
                     match s {
@@ -673,6 +689,15 @@ mod tests {
             roundtrip(50_000_000, 50_000_000, 0),
             Some((6_250_000_000, 6_250_000_000, 0))
         );
+    }
+
+    #[test]
+    fn htb_xstats_reads_lends_and_borrows() {
+        let mut v = 7u32.to_ne_bytes().to_vec();
+        v.extend(9u32.to_ne_bytes());
+        v.extend([0u8; 12]);
+        assert_eq!(htb_xstats(&v), Some((7, 9)));
+        assert_eq!(htb_xstats(&v[..6]), None);
     }
 
     #[test]

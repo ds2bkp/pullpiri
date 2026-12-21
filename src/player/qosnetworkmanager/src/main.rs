@@ -269,9 +269,13 @@ impl Lane {
         let counters: BTreeMap<String, u64> =
             stats.iter().map(|(k, v)| (k.clone(), v.bytes)).collect();
         let now = Instant::now();
+        // Pre-shaping inflow (eBPF). None in the CLI fallback or when the map cannot be read: reported as null.
+        let ingress = bpf::ingress_bytes(&r).unwrap_or(None);
         let mut flows = Vec::new();
         for r in self.registrations.values() {
             let class = format!("{h}:{:x}", 1 + self.slots[&r.model_id]);
+            let ingress_bytes = ingress.as_ref().and_then(|m| m.get(&class).copied());
+            let kernel = stats.get(&class);
             let bytes = *counters.get(&class).ok_or("Missing QoS class statistics")?;
             let throughput = if let Some((at, old)) = &self.previous {
                 let last = *old.get(&class).ok_or("Previous class counter missing")?;
@@ -283,20 +287,29 @@ impl Lane {
                 None
             };
             flows.push(json!({"model":r.model_id,"direction":r.direction,"wanIp":r.ip.to_string(),"level":r.qos.level,"bytes":bytes,"throughputMbps":throughput,
+                "ingressBytes":ingress_bytes,"lended":kernel.map(|k|k.lended),"borrowed":kernel.map(|k|k.borrowed),
                 "transmissionObserved":throughput.is_some_and(|v|v>0.0)}));
         }
         self.previous = Some((now, counters));
         // Idle capacity is lent only while the guaranteed classes stay calm; when a ceiling has to change
         // (lend more, or reclaim at once) the kernel plan is applied and read back again.
         if borrowing::observe(r.device(), &stats) {
-            self.snapshot["policy"] = apply(
-                &self.registrations,
-                self.observation.as_ref(),
-                &self.slots,
-                &self.feedback,
-                None,
-            )?;
-            self.snapshot["policy"]["planVersion"] = json!(self.version);
+            // Light path: change only the ceilings that moved. If it fails, the full plan is applied and
+            // read back again, which also repairs a half-applied state.
+            match tc::apply_ceil_updates(&r) {
+                Ok(_) => self.snapshot["policy"]["borrowing"] = borrowing::summary(r.device()),
+                Err(e) => {
+                    println!("QoS ceil update failed, applying the full plan: {e}");
+                    self.snapshot["policy"] = apply(
+                        &self.registrations,
+                        self.observation.as_ref(),
+                        &self.slots,
+                        &self.feedback,
+                        None,
+                    )?;
+                    self.snapshot["policy"]["planVersion"] = json!(self.version);
+                }
+            }
         }
         self.snapshot["flows"] = json!(flows);
         self.snapshot["measurementUnixMs"] = json!(std::time::SystemTime::now()

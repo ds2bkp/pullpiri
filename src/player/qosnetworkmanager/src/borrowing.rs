@@ -31,6 +31,8 @@ const ACTIVE_BORROW_KBIT: f64 = 50.0;
 /// A ceiling change smaller than this share of the budget (and 100 kbit/s) is not written to the kernel.
 const CHANGE_PERCENT: u64 = 3;
 const CHANGE_MIN_KBIT: u64 = 100;
+/// Instantaneous usage (percent of the rate) that reclaims at once. Experimental value, tune with measurements.
+const FAST_RECLAIM_PERCENT: f64 = 70.0;
 
 /// Kernel counters of one HTB class (`tc -s class`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,12 +41,25 @@ pub(crate) struct ClassStat {
     pub backlog: u64,
     pub drops: u64,
     pub overlimits: u64,
+    /// HTB xstats: packets this class lent to children / borrowed from its parent (`tc_htb_xstats`).
+    pub lended: u64,
+    pub borrowed: u64,
+}
+
+/// A ceiling that the controller wants but the kernel has not confirmed yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClassChange {
+    pub class: String,
+    pub rate_kbit: u64,
+    pub ceil_kbit: u64,
+    pub prio: u32,
 }
 
 /// Planned class: guaranteed `rate`, policy ceiling `cap` (kbit/s) and QoS level rank (0 = highest).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClassInfo {
     pub class: String,
+    pub model: String,
     pub rank: u8,
     pub rate_kbit: u64,
     pub cap_kbit: u64,
@@ -64,6 +79,10 @@ pub(crate) struct Tuning {
     margin_permille: u64,
     step_permille: u64,
     interval: Duration,
+    /// A guaranteed class lends only while its usage stays at or below this share (permille) of its rate.
+    /// Downlink: the radio bottleneck is upstream of HTB, so a class that is slow but not idle may be backing
+    /// off after radio loss and is not treated as idle. Experimental value, tune with PER measurements.
+    idle_permille: u64,
 }
 
 impl Tuning {
@@ -74,18 +93,23 @@ impl Tuning {
                 margin_permille: 100,
                 step_permille: 25,
                 interval: Duration::from_millis(250),
+                idle_permille: 200,
             },
             Direction::Uplink => Tuning {
                 hungry_hold: Duration::from_secs(1),
                 margin_permille: 20,
                 step_permille: 100,
                 interval: Duration::from_millis(250),
+                idle_permille: 1000,
             },
         }
     }
 }
 
 struct Track {
+    model: String,
+    /// Ceiling confirmed in the kernel (0 = not confirmed yet). A difference to `ceil_kbit` is retried.
+    applied_kbit: u64,
     bytes: Option<u64>,
     drops: u64,
     usage_kbit: f64,
@@ -121,20 +145,36 @@ impl Controller {
         let hold_until = now + self.tuning.hungry_hold;
         let reset = self.budget_kbit > 0 && budget_kbit * 10 < self.budget_kbit * 9;
         let mut tracks = BTreeMap::new();
+        // State follows the model, not the slot: slots are compacted when models come and go.
+        let mut old: Vec<(String, Track)> = std::mem::take(&mut self.tracks).into_iter().collect();
         for info in &infos {
-            let track = match self.tracks.remove(&info.class) {
-                Some(mut t) if !reset => {
+            let found = old.iter().position(|(_, t)| t.model == info.model);
+            let track = match found.map(|i| old.swap_remove(i)) {
+                Some((class, mut t)) if !reset => {
+                    if class != info.class {
+                        // Counters belong to the old kernel class: new baseline, protected start.
+                        t.bytes = None;
+                        t.drops = 0;
+                        t.usage_kbit = 0.0;
+                        t.ceil_kbit = info.rate_kbit;
+                        t.applied_kbit = 0;
+                        t.hungry_until = hold_until;
+                    }
                     t.ceil_kbit = t
                         .ceil_kbit
                         .clamp(info.rate_kbit, info.cap_kbit.max(info.rate_kbit));
                     t
                 }
-                Some(mut t) => {
+                Some((_, mut t)) => {
                     t.ceil_kbit = info.rate_kbit;
                     t.hungry_until = hold_until;
+                    t.bytes = None;
+                    t.drops = 0;
                     t
                 }
                 None => Track {
+                    model: info.model.clone(),
+                    applied_kbit: 0,
                     bytes: None,
                     drops: 0,
                     usage_kbit: 0.0,
@@ -155,6 +195,43 @@ impl Controller {
     /// Ceiling (kbit/s) currently granted to the class.
     pub(crate) fn ceil(&self, class: &str) -> Option<u64> {
         self.tracks.get(class).map(|t| t.ceil_kbit)
+    }
+
+    /// The kernel has confirmed the current ceilings.
+    pub(crate) fn commit(&mut self) {
+        for t in self.tracks.values_mut() {
+            t.applied_kbit = t.ceil_kbit;
+        }
+    }
+
+    /// Ceilings the kernel has not confirmed yet, with the rate and priority needed to write them.
+    pub(crate) fn pending_changes(&self) -> Vec<ClassChange> {
+        self.infos
+            .iter()
+            .filter_map(|i| {
+                let t = self.tracks.get(&i.class)?;
+                (t.applied_kbit != t.ceil_kbit).then(|| ClassChange {
+                    class: i.class.clone(),
+                    rate_kbit: i.rate_kbit,
+                    ceil_kbit: t.ceil_kbit,
+                    prio: u32::from(i.rank),
+                })
+            })
+            .collect()
+    }
+
+    /// The kernel confirmed `ceil_kbit` for `class` (ignored when the controller moved on meanwhile).
+    pub(crate) fn mark_applied(&mut self, class: &str, ceil_kbit: u64) {
+        if let Some(t) = self.tracks.get_mut(class) {
+            if t.ceil_kbit == ceil_kbit {
+                t.applied_kbit = ceil_kbit;
+            }
+        }
+    }
+
+    /// A ceiling is not confirmed in the kernel yet (for example the last apply failed).
+    pub(crate) fn pending(&self) -> bool {
+        self.tracks.values().any(|t| t.applied_kbit != t.ceil_kbit)
     }
 
     pub(crate) fn state(&self) -> &'static str {
@@ -197,6 +274,8 @@ impl Controller {
 
         // 1) Measure usage and hunger of every class.
         let mut limited: BTreeMap<String, bool> = BTreeMap::new();
+        // Highest-priority guaranteed class that dropped packets in this sample.
+        let mut drop_rank: Option<u8> = None;
         for info in &self.infos {
             let (Some(stat), Some(t)) = (stats.get(&info.class), self.tracks.get_mut(&info.class))
             else {
@@ -210,7 +289,14 @@ impl Controller {
             t.bytes = Some(stat.bytes);
             t.drops = stat.drops;
             let backlogged = stat.backlog > 0 || dropped;
-            if info.guaranteed() && (backlogged || t.usage_kbit >= 0.9 * info.rate_kbit as f64) {
+            if info.guaranteed() && dropped {
+                drop_rank = Some(drop_rank.map_or(info.rank, |r| r.min(info.rank)));
+            }
+            if info.guaranteed()
+                && (backlogged
+                    || t.usage_kbit >= 0.9 * info.rate_kbit as f64
+                    || inst >= FAST_RECLAIM_PERCENT / 100.0 * info.rate_kbit as f64)
+            {
                 t.hungry_until = now + self.tuning.hungry_hold;
             }
             let at_ceiling =
@@ -219,12 +305,15 @@ impl Controller {
         }
 
         // 2) Pool: guaranteed capacity that calm classes leave unused, minus the safety margin.
+        let idle = self.tuning.idle_permille;
         let slack: u64 = self
             .infos
             .iter()
             .filter(|i| i.guaranteed())
             .filter_map(|i| self.tracks.get(&i.class).map(|t| (i, t)))
-            .filter(|(_, t)| now >= t.hungry_until)
+            .filter(|(i, t)| {
+                now >= t.hungry_until && t.usage_kbit * 1000.0 <= (i.rate_kbit * idle) as f64
+            })
             .map(|(i, t)| i.rate_kbit.saturating_sub(t.usage_kbit as u64))
             .sum();
         let pool = slack.saturating_sub(margin);
@@ -243,7 +332,10 @@ impl Controller {
             let cap_extra = info.cap_kbit.saturating_sub(info.rate_kbit);
             let cur_extra = t.ceil_kbit.saturating_sub(info.rate_kbit);
             let wants_more = limited.get(&info.class).copied().unwrap_or(false);
-            let want = if wants_more {
+            // A higher class dropped packets: lower classes give their borrowed capacity back.
+            let want = if drop_rank.is_some_and(|r| info.rank > r) {
+                0
+            } else if wants_more {
                 cur_extra + step
             } else if t.usage_kbit > info.rate_kbit as f64 + ACTIVE_BORROW_KBIT {
                 cur_extra
@@ -255,7 +347,10 @@ impl Controller {
             let target = info.rate_kbit + extra;
             // Leaving or returning to the floor and reaching the policy cap are always written, however small.
             let at_limit = target == info.rate_kbit || target == info.rate_kbit + cap_extra;
-            if target != t.ceil_kbit && (at_limit || target.abs_diff(t.ceil_kbit) >= threshold) {
+            // Reclaiming is never delayed by the change threshold, so the pool is not exceeded.
+            if target != t.ceil_kbit
+                && (at_limit || target < t.ceil_kbit || target.abs_diff(t.ceil_kbit) >= threshold)
+            {
                 t.ceil_kbit = target;
                 changed = true;
             }
@@ -294,7 +389,25 @@ pub(crate) fn ceil(device: &str, class: &str) -> Option<u64> {
 pub(crate) fn observe(device: &str, stats: &BTreeMap<String, ClassStat>) -> bool {
     registry()
         .get_mut(device)
-        .is_some_and(|c| c.observe(Instant::now(), stats))
+        .is_some_and(|c| c.observe(Instant::now(), stats) || c.pending())
+}
+
+pub(crate) fn pending_changes(device: &str) -> Vec<ClassChange> {
+    registry()
+        .get(device)
+        .map_or_else(Vec::new, Controller::pending_changes)
+}
+
+pub(crate) fn mark_applied(device: &str, class: &str, ceil_kbit: u64) {
+    if let Some(c) = registry().get_mut(device) {
+        c.mark_applied(class, ceil_kbit);
+    }
+}
+
+pub(crate) fn commit(device: &str) {
+    if let Some(c) = registry().get_mut(device) {
+        c.commit();
+    }
 }
 
 pub(crate) fn summary(device: &str) -> Value {
@@ -314,6 +427,7 @@ mod tests {
     fn info(class: &str, rank: u8, rate: u64, cap: u64) -> ClassInfo {
         ClassInfo {
             class: class.into(),
+            model: format!("m{class}"),
             rank,
             rate_kbit: rate,
             cap_kbit: cap,
@@ -325,6 +439,7 @@ mod tests {
             backlog,
             drops,
             overlimits: 0,
+            ..ClassStat::default()
         }
     }
     // 15 Mbit budget: Emergency 7 and Realtime 8 guaranteed, Deadline and BestEffort preempted (8 kbit floor).
@@ -604,5 +719,110 @@ mod tests {
             let took = back.expect("borrowing is reclaimed");
             assert!(took <= 1.0, "{direction:?}: reclaimed after {took}s");
         }
+    }
+
+    // Idle Emergency, busy Realtime: Deadline and BestEffort borrow Emergency's capacity.
+    fn borrowing_controller() -> (Controller, Instant, [u64; 4]) {
+        let (mut c, t0) = setup(Direction::Downlink);
+        let mut total = [0u64; 4];
+        run(
+            &mut c,
+            t0,
+            &mut total,
+            0.0,
+            12.0,
+            [100, 8_000, 800, 800],
+            [0, 0, 100_000, 100_000],
+        );
+        (c, t0, total)
+    }
+
+    #[test]
+    fn slot_reused_by_another_model_starts_protected() {
+        let (mut c, t0, _) = borrowing_controller();
+        assert!(c.ceil("7a:3").unwrap() > 8, "the old model borrowed");
+        // The Deadline model is removed: BestEffort is compacted into slot 7a:3.
+        c.plan(
+            t0 + Duration::from_secs(12),
+            15_000,
+            vec![
+                info("7a:1", 0, 7_000, 7_000),
+                info("7a:2", 1, 8_000, 15_000),
+                ClassInfo {
+                    class: "7a:3".into(),
+                    model: "m7a:4".into(),
+                    rank: 3,
+                    rate_kbit: 8,
+                    cap_kbit: 15_000,
+                },
+            ],
+        );
+        assert_eq!(c.ceil("7a:3"), Some(8), "no borrowing state is inherited");
+        assert_eq!(c.ceil("7a:4"), None);
+    }
+
+    #[test]
+    fn higher_class_drops_reclaim_lower_borrowing_at_once() {
+        let (mut c, t0, mut total) = borrowing_controller();
+        assert!(c.ceil("7a:3").unwrap() > 8);
+        let mut drops = 0;
+        let mut reclaimed = None;
+        let mut s = 12.0;
+        while s < 16.0 {
+            drops += 5;
+            let mut map = BTreeMap::new();
+            for i in 0..4 {
+                total[i] += (1_000.0 / 8.0 * 0.25 * [100, 8_000, 800, 800][i] as f64) as u64;
+                let d = if i == 1 { drops } else { 0 };
+                map.insert(format!("7a:{}", i + 1), stat(total[i], 0, d));
+            }
+            c.observe(t0 + Duration::from_secs_f64(s), &map);
+            if reclaimed.is_none() && c.ceil("7a:3") == Some(8) && c.ceil("7a:4") == Some(8) {
+                reclaimed = Some(s - 12.0);
+            }
+            s += 0.25;
+        }
+        let took = reclaimed.expect("lower classes give the capacity back");
+        assert!(took <= 0.5, "reclaimed after {took}s");
+    }
+
+    #[test]
+    fn unconfirmed_ceiling_is_retried_until_committed() {
+        let (mut c, _, _) = borrowing_controller();
+        assert!(c.pending(), "a changed ceiling is not applied yet");
+        c.commit();
+        assert!(!c.pending());
+    }
+
+    #[test]
+    fn downlink_does_not_lend_from_a_slow_but_active_class() {
+        let (mut c, t0) = setup(Direction::Downlink);
+        let mut total = [0u64; 4];
+        // Emergency sends 3 Mbit of 7: it may be backing off after radio loss, so it is not idle.
+        run(
+            &mut c,
+            t0,
+            &mut total,
+            0.0,
+            20.0,
+            [3_000, 8_000, 800, 800],
+            [0, 0, 100_000, 100_000],
+        );
+        assert_eq!(c.ceil("7a:3"), Some(8));
+        assert_eq!(c.ceil("7a:4"), Some(8));
+    }
+
+    #[test]
+    fn pending_changes_list_only_unconfirmed_ceilings() {
+        let (mut c, _, _) = borrowing_controller();
+        let pending = c.pending_changes();
+        assert!(!pending.is_empty());
+        let first = pending[0].clone();
+        c.mark_applied(&first.class, first.ceil_kbit);
+        assert!(c.pending_changes().iter().all(|p| p.class != first.class));
+        // A stale confirmation for an older ceiling does not count.
+        c.mark_applied(&first.class, first.ceil_kbit + 1);
+        c.commit();
+        assert!(c.pending_changes().is_empty());
     }
 }

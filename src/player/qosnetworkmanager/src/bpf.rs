@@ -10,7 +10,7 @@
 //! `PULLPIRI_QOS_CLASSIFIER=cli` is set, every entry point returns `Ok(false)` and the caller keeps using the
 //! CLI classifiers.
 use crate::{Direction, ModelRegistration};
-use aya::maps::HashMap as BpfHashMap;
+use aya::maps::{HashMap as BpfHashMap, PerCpuArray};
 use aya::programs::tc::{
     qdisc_add_clsact, NlOptions, SchedClassifier, SchedClassifierLinkId, TcAttachOptions,
     TcAttachType,
@@ -257,6 +257,28 @@ pub(crate) fn release(r: &ModelRegistration) -> Result<bool, String> {
     .is_some())
 }
 
+/// Pre-shaping bytes per class (`7a:1`), summed over all CPUs. `Ok(None)`: eBPF is not in use (CLI fallback),
+/// the caller reports the counter as unavailable instead of failing.
+pub(crate) fn ingress_bytes(
+    r: &ModelRegistration,
+) -> Result<Option<BTreeMap<String, u64>>, String> {
+    let base: u32 = match r.direction {
+        Direction::Downlink => 0,
+        Direction::Uplink => 16,
+    };
+    let handle = r.handle();
+    with_state(|s| {
+        let map = s.ebpf.map("INGRESS_BYTES").ok_or("missing eBPF map")?;
+        let array: PerCpuArray<_, u64> = PerCpuArray::try_from(map).map_err(|e| e.to_string())?;
+        let mut out = BTreeMap::new();
+        for minor in 1..16u32 {
+            let values = array.get(&(base + minor), 0).map_err(|e| e.to_string())?;
+            out.insert(format!("{handle}:{minor:x}"), values.iter().sum());
+        }
+        Ok(out)
+    })
+}
+
 /// Attach mode actually used (`tcx` or `cls_bpf`), for the policy snapshot.
 pub(crate) fn mode() -> &'static str {
     match STATE.lock().as_deref() {
@@ -348,8 +370,23 @@ mod tests {
             grown("7a:10")
         );
         assert_eq!(grown("7a:1"), 0);
+        // Pre-shaping counter: classified packets only, a whole frame each (>= payload), none for other classes.
+        let inflow = ingress(&s, 3);
+        assert!(
+            inflow >= 50 * 200,
+            "ingress bytes of the model class {inflow}"
+        );
+        assert_eq!(ingress(&s, 1), 0);
+        assert_eq!(ingress(&s, 0), 0, "unclassified traffic is not counted");
         s.detach_except(&["downlink_egress"], &[]).unwrap();
         crate::netlink::del_qdisc("lo", "root", "7a:").unwrap();
+    }
+
+    // Pre-shaping bytes of one INGRESS_BYTES slot (all CPUs). The counters start at 0 for every `load()`.
+    fn ingress(s: &State, index: u32) -> u64 {
+        let map = s.ebpf.map("INGRESS_BYTES").unwrap();
+        let array: PerCpuArray<_, u64> = PerCpuArray::try_from(map).unwrap();
+        array.get(&index, 0).unwrap().iter().sum()
     }
 
     fn sh(script: &str) {
@@ -374,14 +411,14 @@ mod tests {
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 let _ = std::process::Command::new("sh")
-                    .args(["-c", "ip netns del ct; ip netns del net"])
+                    .args(["-c", "ip netns del ct; ip netns del net; while iptables -D FORWARD -i br0 -o wan0 -j ACCEPT -m comment --comment pullpiri-qos-test; do :; done; while iptables -D FORWARD -i wan0 -o br0 -j ACCEPT -m comment --comment pullpiri-qos-test; do :; done"])
                     .output();
             }
         }
         let _cleanup = Cleanup;
         drop(
             std::process::Command::new("sh")
-                .args(["-c", "ip netns del ct; ip netns del net"])
+                .args(["-c", "ip netns del ct; ip netns del net; while iptables -D FORWARD -i br0 -o wan0 -j ACCEPT -m comment --comment pullpiri-qos-test; do :; done; while iptables -D FORWARD -i wan0 -o br0 -j ACCEPT -m comment --comment pullpiri-qos-test; do :; done"])
                 .output(),
         );
         sh("ip netns add ct; ip netns add net
@@ -393,7 +430,9 @@ mod tests {
             ip netns exec net sh -c 'ip link set lo up; ip addr add 192.168.50.2/24 dev wan1; ip link set wan1 up'
             echo 1 > /proc/sys/net/ipv4/ip_forward
             for f in all default br0 wan0; do echo 0 > /proc/sys/net/ipv4/conf/$f/rp_filter; done
-            iptables -t nat -A POSTROUTING -o wan0 -j MASQUERADE");
+            iptables -t nat -A POSTROUTING -o wan0 -j MASQUERADE
+            iptables -I FORWARD 1 -i br0 -o wan0 -j ACCEPT -m comment --comment pullpiri-qos-test
+            iptables -I FORWARD 1 -i wan0 -o br0 -j ACCEPT -m comment --comment pullpiri-qos-test");
         let Loaded::Ready(mut s) = load() else {
             panic!("eBPF classifiers could not be loaded");
         };
@@ -426,5 +465,12 @@ mod tests {
             grown("7b:10")
         );
         assert_eq!(grown("7b:1"), 0);
+        let inflow = ingress(&s, 16 + 3);
+        assert!(
+            inflow >= 40 * 200,
+            "ingress bytes of the model class {inflow}"
+        );
+        assert_eq!(ingress(&s, 16 + 1), 0);
+        assert_eq!(ingress(&s, 0), 0, "Downlink slots stay untouched");
     }
 }

@@ -381,6 +381,37 @@ pub(crate) fn apply(
     }
     result
 }
+/// Write only the ceilings the adaptive controller changed (in-place `change` of the HTB class, no CLI, no
+/// capacity re-plan) and read each one back. A ceiling counts as applied only after the readback matches.
+/// Returns the number of classes written.
+pub(crate) fn apply_ceil_updates(r: &ModelRegistration) -> Result<usize, String> {
+    let (d, h) = (r.device(), r.handle());
+    let changes = crate::borrowing::pending_changes(d);
+    if changes.is_empty() {
+        return Ok(0);
+    }
+    authorize(r)?;
+    let parent = format!("{h}:{:x}", crate::netlink::HTB_PARENT_MINOR);
+    for c in &changes {
+        crate::netlink::htb_class(d, &parent, &c.class, c.rate_kbit, c.ceil_kbit, c.prio)?;
+    }
+    let classes = crate::netlink::class_json(d)?;
+    for c in &changes {
+        let found = classes
+            .iter()
+            .find(|k| k["classId"] == c.class)
+            .ok_or("Missing HTB class")?;
+        let plan = ClassPlan {
+            rate: c.rate_kbit,
+            ceil: c.ceil_kbit,
+            prio: c.prio,
+        };
+        verify_htb(found, &plan, &parent)?;
+        crate::borrowing::mark_applied(d, &c.class, c.ceil_kbit);
+    }
+    Ok(changes.len())
+}
+
 // Require both queue settings and classifier readback to match the approved scope.
 // Recompute Deadline demand from current observations and capacity, not old acceleration.
 fn apply_inner(
@@ -511,6 +542,7 @@ fn apply_inner(
         .enumerate()
         .map(|(position, r)| ClassInfo {
             class: format!("{h}:{:x}", 1 + slots[&r.model_id]),
+            model: r.model_id.clone(),
             rank: level_rank(r.qos.level) as u8,
             rate_kbit: rates[position],
             cap_kbit: htb_cap_kbit(r, rates[position], whole, details.get(&r.model_id)),
@@ -610,6 +642,8 @@ fn apply_inner(
     if !has_fq_codel_leaf(&queues, &default_class, "999:") {
         return Err("Missing fq_codel leaf".into());
     }
+    // The kernel confirmed every ceiling (read back above): only now the controller treats them as applied.
+    crate::borrowing::commit(d);
     // Expose verified settings separately from actual transmission success.
     Ok(
         json!({"budgetMbps":budget,"degraded":plan.degraded,"allocations":allocations,"verified":true,"unclassifiedMbps":unclassified as f64/1000.0,"reservedUnclassifiedMbps":reserve,
