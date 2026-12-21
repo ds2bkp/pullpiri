@@ -88,7 +88,9 @@ pub(crate) struct Tuning {
     /// A guaranteed class lends only while its usage stays at or below this share (permille) of its rate.
     /// Downlink: the radio bottleneck is upstream of HTB, so a class that is slow but not idle may be backing
     /// off after radio loss and is not treated as idle. Experimental value, tune with PER measurements.
-    idle_permille: u64,
+    idle_enter_permille: u64,
+    /// Once lending, a class keeps lending until its usage exceeds this share (hysteresis against flapping).
+    idle_exit_permille: u64,
 }
 
 impl Tuning {
@@ -99,14 +101,16 @@ impl Tuning {
                 margin_permille: 100,
                 step_permille: 25,
                 interval: Duration::from_millis(250),
-                idle_permille: 200,
+                idle_enter_permille: 150,
+                idle_exit_permille: 250,
             },
             Direction::Uplink => Tuning {
                 hungry_hold: Duration::from_secs(1),
                 margin_permille: 20,
                 step_permille: 100,
                 interval: Duration::from_millis(250),
-                idle_permille: 1000,
+                idle_enter_permille: 1000,
+                idle_exit_permille: 1000,
             },
         }
     }
@@ -114,6 +118,8 @@ impl Tuning {
 
 struct Track {
     model: String,
+    /// Currently counted as idle (may lend), with hysteresis.
+    lending: bool,
     /// Ceiling confirmed in the kernel (0 = not confirmed yet). A difference to `ceil_kbit` is retried.
     applied_kbit: u64,
     bytes: Option<u64>,
@@ -152,7 +158,7 @@ impl Controller {
     pub(crate) fn plan(&mut self, now: Instant, budget_kbit: u64, infos: Vec<ClassInfo>) {
         let hold_until = now + self.tuning.hungry_hold;
         let reset = self.budget_kbit > 0
-            && budget_kbit * 100 < self.budget_kbit * (100 - SEVERE_DROP_PERCENT);
+            && budget_kbit * 100 <= self.budget_kbit * (100 - SEVERE_DROP_PERCENT);
         let mut tracks = BTreeMap::new();
         // State follows the model, not the slot: slots are compacted when models come and go.
         let mut old: Vec<(String, Track)> = std::mem::take(&mut self.tracks).into_iter().collect();
@@ -175,7 +181,8 @@ impl Controller {
                         // Within-radio jitter (e.g. 5G 97 -> 80 Mbps): scale ceiling down proportionally
                         // instead of snapping to the 8 kbit/s floor and wiping out hold timers.
                         t.ceil_kbit = (u128::from(t.ceil_kbit) * u128::from(budget_kbit)
-                            / u128::from(self.budget_kbit)) as u64;
+                            / u128::from(self.budget_kbit))
+                            as u64;
                     }
                     t.ceil_kbit = t
                         .ceil_kbit
@@ -191,6 +198,7 @@ impl Controller {
                 }
                 None => Track {
                     model: info.model.clone(),
+                    lending: false,
                     applied_kbit: 0,
                     bytes: None,
                     drops: 0,
@@ -200,6 +208,35 @@ impl Controller {
                 },
             };
             tracks.insert(info.class.clone(), track);
+        }
+        // A smaller budget shrinks the pool at least in proportion. Scaling each ceiling is only a first step:
+        // trim the total borrowed capacity to the scaled pool, lowest QoS level first, so the limit holds
+        // right after the plan and not only after the next sample.
+        if !reset && self.budget_kbit > 0 && budget_kbit < self.budget_kbit {
+            let allowed = (u128::from(self.pool_kbit) * u128::from(budget_kbit)
+                / u128::from(self.budget_kbit)) as u64;
+            let mut order: Vec<&ClassInfo> = infos.iter().collect();
+            order.sort_by_key(|i| std::cmp::Reverse(i.rank));
+            let mut total: u64 = infos
+                .iter()
+                .filter_map(|i| {
+                    tracks
+                        .get(&i.class)
+                        .map(|t| t.ceil_kbit.saturating_sub(i.rate_kbit))
+                })
+                .sum();
+            for info in order {
+                if total <= allowed {
+                    break;
+                }
+                if let Some(t) = tracks.get_mut(&info.class) {
+                    let extra = t.ceil_kbit.saturating_sub(info.rate_kbit);
+                    let cut = extra.min(total - allowed);
+                    t.ceil_kbit -= cut;
+                    total -= cut;
+                }
+            }
+            self.pool_kbit = allowed;
         }
         self.tracks = tracks;
         self.infos = infos;
@@ -307,6 +344,12 @@ impl Controller {
             t.bytes = Some(stat.bytes);
             t.drops = stat.drops;
             let backlogged = stat.backlog > 0 || dropped;
+            let share = if t.lending {
+                self.tuning.idle_exit_permille
+            } else {
+                self.tuning.idle_enter_permille
+            };
+            t.lending = t.usage_kbit * 1000.0 <= (info.rate_kbit * share) as f64;
             if !self.traffic_seen && (inst >= ACTIVE_BORROW_KBIT || backlogged) {
                 self.traffic_seen = true;
             }
@@ -345,15 +388,12 @@ impl Controller {
         }
 
         // 2) Pool: guaranteed capacity that calm classes leave unused, minus the safety margin.
-        let idle = self.tuning.idle_permille;
         let slack: u64 = self
             .infos
             .iter()
             .filter(|i| i.guaranteed())
             .filter_map(|i| self.tracks.get(&i.class).map(|t| (i, t)))
-            .filter(|(i, t)| {
-                now >= t.hungry_until && t.usage_kbit * 1000.0 <= (i.rate_kbit * idle) as f64
-            })
+            .filter(|(_, t)| now >= t.hungry_until && t.lending)
             .map(|(i, t)| i.rate_kbit.saturating_sub(t.usage_kbit as u64))
             .sum();
         let pool = slack.saturating_sub(margin);
@@ -988,5 +1028,96 @@ mod tests {
             c.ceil("7a:4").unwrap() > opened,
             "headroom ramps ceiling before hitting drops"
         );
+    }
+
+    fn same_infos() -> Vec<ClassInfo> {
+        vec![
+            info("7a:1", 0, 7_000, 7_000),
+            info("7a:2", 1, 8_000, 15_000),
+            info("7a:3", 2, 8, 15_000),
+            info("7a:4", 3, 8, 15_000),
+        ]
+    }
+
+    #[test]
+    fn a_budget_drop_of_exactly_the_severe_limit_resets_borrowing() {
+        let (mut c, t0, _) = borrowing_controller();
+        assert!(c.ceil("7a:3").unwrap() > 8, "the class borrowed");
+        // 15_000 -> 9_750 is exactly -35 %: the limit is inclusive.
+        c.plan(t0 + Duration::from_secs(12), 9_750, same_infos());
+        assert_eq!(c.ceil("7a:3"), Some(8));
+        assert_eq!(c.ceil("7a:4"), Some(8));
+    }
+
+    #[test]
+    fn a_smaller_budget_trims_borrowing_to_the_scaled_pool_at_once() {
+        let (mut c, t0, _) = borrowing_controller();
+        let extra = |c: &Controller| -> u64 {
+            c.infos
+                .iter()
+                .map(|i| c.ceil(&i.class).unwrap().saturating_sub(i.rate_kbit))
+                .sum()
+        };
+        let pool = c.pool_kbit;
+        assert!(extra(&c) > 0 && pool > 0, "borrowing before the drop");
+        // -20 %: below the severe limit, so no reset, but the total must follow the smaller pool.
+        c.plan(t0 + Duration::from_secs(12), 12_000, same_infos());
+        let allowed = c.pool_kbit;
+        assert!(allowed < pool, "pool scaled down ({pool} -> {allowed})");
+        assert!(
+            extra(&c) <= allowed,
+            "borrowed {} stays within the scaled pool {allowed}",
+            extra(&c)
+        );
+    }
+
+    #[test]
+    fn idle_detection_has_hysteresis_between_enter_and_exit() {
+        // A class that is lending keeps lending at 20 % usage (exit limit 25 %).
+        let (mut c, t0) = setup(Direction::Downlink);
+        let mut total = [0u64; 4];
+        run(
+            &mut c,
+            t0,
+            &mut total,
+            0.0,
+            3.0,
+            [700, 8_000, 800, 800],
+            [0, 0, 0, 0],
+        );
+        assert!(c.tracks["7a:1"].lending, "10 % usage lends");
+        run(
+            &mut c,
+            t0,
+            &mut total,
+            3.0,
+            8.0,
+            [1_400, 8_000, 800, 800],
+            [0, 0, 0, 0],
+        );
+        assert!(c.tracks["7a:1"].lending, "20 % keeps lending");
+        // A class that stopped lending does not start again at 20 % (enter limit 15 %).
+        let (mut c, t0) = setup(Direction::Downlink);
+        let mut total = [0u64; 4];
+        run(
+            &mut c,
+            t0,
+            &mut total,
+            0.0,
+            5.0,
+            [2_800, 8_000, 800, 800],
+            [0, 0, 0, 0],
+        );
+        assert!(!c.tracks["7a:1"].lending, "40 % does not lend");
+        run(
+            &mut c,
+            t0,
+            &mut total,
+            5.0,
+            10.0,
+            [1_400, 8_000, 800, 800],
+            [0, 0, 0, 0],
+        );
+        assert!(!c.tracks["7a:1"].lending, "20 % does not start lending");
     }
 }
