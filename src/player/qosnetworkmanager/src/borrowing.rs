@@ -24,11 +24,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// A class at or below the preempted floor (`tc::PREEMPTED_FLOOR_KBIT`, 8 KB/s) has no allocation: it keeps
-/// a TCP flow alive but has nothing to lend and is not a protected class.
-use crate::tc::PREEMPTED_FLOOR_KBIT;
 /// Usage above the guaranteed rate (kbit/s) that still counts as actively borrowing.
-/// Kept below 100 kbit/s so a recovering adaptive flow (e.g. 0.1 Mbps UDP) is not dropped back to 8 kbit/s.
+/// Kept below 100 kbit/s so a recovering adaptive flow (e.g. 0.1 Mbps UDP) is not dropped back to the floor.
 const ACTIVE_BORROW_KBIT: f64 = 25.0;
 /// A ceiling change smaller than this share of the budget (and 100 kbit/s) is not written to the kernel.
 const CHANGE_PERCENT: u64 = 3;
@@ -62,7 +59,8 @@ pub(crate) struct ClassChange {
     pub prio: u32,
 }
 
-/// Planned class: guaranteed `rate`, policy ceiling `cap` (kbit/s) and QoS level rank (0 = highest).
+/// Planned class: guaranteed `rate`, policy ceiling `cap` (kbit/s), QoS level rank (0 = highest),
+/// and whether the allocator granted a positive share (`allocated_mbps > 0.0`) vs a preempted floor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClassInfo {
     pub class: String,
@@ -70,11 +68,12 @@ pub(crate) struct ClassInfo {
     pub rank: u8,
     pub rate_kbit: u64,
     pub cap_kbit: u64,
+    pub guaranteed: bool,
 }
 
 impl ClassInfo {
     fn guaranteed(&self) -> bool {
-        self.rate_kbit > PREEMPTED_FLOOR_KBIT
+        self.guaranteed
     }
 }
 
@@ -517,6 +516,7 @@ mod tests {
             rank,
             rate_kbit: rate,
             cap_kbit: cap,
+            guaranteed: rate > crate::tc::PREEMPTED_FLOOR_KBIT,
         }
     }
     fn stat(bytes: u64, backlog: u64, drops: u64) -> ClassStat {
@@ -840,6 +840,7 @@ mod tests {
                     rank: 3,
                     rate_kbit: 64,
                     cap_kbit: 15_000,
+                    guaranteed: false,
                 },
             ],
         );
@@ -1124,5 +1125,67 @@ mod tests {
             [0, 0, 0, 0],
         );
         assert!(!c.tracks["7a:1"].lending, "20 % does not start lending");
+    }
+
+    #[test]
+    fn guaranteed_flag_separates_allocated_floor_rate_from_preempted_class() {
+        // Under tight budgets (e.g. 1 Mbit with 15 models), a guaranteed class may be trimmed down to the
+        // 64 kbit/s kernel rate while still holding allocated_mbps > 0.0. Its drops must still reclaim lower
+        // borrowing rather than being ignored as a preempted floor.
+        let t0 = Instant::now();
+        let mut c = Controller::new(Direction::Uplink);
+        c.plan(
+            t0,
+            1_000,
+            vec![
+                ClassInfo {
+                    class: "7b:1".into(),
+                    model: "em1".into(),
+                    rank: 0,
+                    rate_kbit: 103,
+                    cap_kbit: 1_000,
+                    guaranteed: true,
+                },
+                ClassInfo {
+                    class: "7b:2".into(),
+                    model: "em2".into(),
+                    rank: 0,
+                    rate_kbit: 64,
+                    cap_kbit: 1_000,
+                    guaranteed: true,
+                },
+                ClassInfo {
+                    class: "7b:3".into(),
+                    model: "be".into(),
+                    rank: 3,
+                    rate_kbit: 64,
+                    cap_kbit: 1_000,
+                    guaranteed: false,
+                },
+            ],
+        );
+        // Prime traffic_seen with em1 and em2 idle while be is backlogged so be borrows.
+        let mut total = [0u64; 3];
+        let mut step = |c: &mut Controller, t: f64, kbps: [u64; 3], backlog: [u64; 3], drops: [u64; 3]| {
+            let mut map = BTreeMap::new();
+            for i in 0..3 {
+                total[i] += (kbps[i] as f64 * 1_000.0 / 8.0 * 0.25) as u64;
+                map.insert(format!("7b:{}", i + 1), stat(total[i], backlog[i], drops[i]));
+            }
+            c.observe(t0 + Duration::from_secs_f64(t), &map);
+        };
+        let mut t = 0.0;
+        while t < 3.0 {
+            step(&mut c, t, [0, 0, 100], [0, 0, 2000], [0, 0, 0]);
+            t += 0.25;
+        }
+        assert!(c.ceil("7b:3").unwrap() > 64, "be borrowed idle slack");
+        // Now em2 (rate_kbit == 64, guaranteed == true) experiences drops -> must reclaim be's borrowing.
+        step(&mut c, t, [0, 64, 100], [0, 0, 2000], [0, 3, 0]);
+        assert_eq!(
+            c.ceil("7b:3"),
+            Some(64),
+            "drops on an allocated class trimmed to 64 kbit/s must still reclaim lower borrowing"
+        );
     }
 }

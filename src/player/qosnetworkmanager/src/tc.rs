@@ -544,13 +544,15 @@ fn apply_inner(
     // of each cap is open right now.
     let infos: Vec<ClassInfo> = registrations
         .values()
+        .zip(&plan.allocations)
         .enumerate()
-        .map(|(position, r)| ClassInfo {
+        .map(|(position, (r, a))| ClassInfo {
             class: format!("{h}:{:x}", 1 + slots[&r.model_id]),
             model: r.model_id.clone(),
             rank: level_rank(r.qos.level) as u8,
             rate_kbit: rates[position],
             cap_kbit: htb_cap_kbit(r, rates[position], whole, details.get(&r.model_id)),
+            guaranteed: a.allocated_mbps > 0.0,
         })
         .collect();
     crate::borrowing::plan(d, first.direction, whole, infos.clone());
