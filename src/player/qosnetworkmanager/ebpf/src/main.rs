@@ -18,17 +18,13 @@
 //!   decision across forwarding because `ip_forward` rewrites `skb->priority` from the TOS.
 //!
 //! Map keys are IPv4 addresses in memory (network) byte order; values are the class minor (slot + 1).
-//!
-//! `INGRESS_BYTES` counts the bytes of every classified packet before HTB (pre-shaping inflow per class).
-//! It is taken at the same hook as the classification, so it sees what reaches the shaper, including what
-//! HTB later queues or drops.
 #![no_std]
 #![no_main]
 
 use aya_ebpf::{
     bindings::__sk_buff,
     macros::{classifier, map},
-    maps::{HashMap, PerCpuArray},
+    maps::HashMap,
     programs::TcContext,
     EbpfContext,
 };
@@ -55,22 +51,6 @@ static DOWNLINK_SLOTS: HashMap<u32, u32> = HashMap::with_max_entries(64, 0);
 #[map]
 static UPLINK_SLOTS: HashMap<u32, u32> = HashMap::with_max_entries(64, 0);
 
-/// Bytes that reach the shaper per class, counted before HTB (what the senders offer, not what HTB passes).
-/// Index = lane base + class minor (1..=15): Downlink 0..16, Uplink 16..32. Per CPU, summed in user space.
-#[map]
-static INGRESS_BYTES: PerCpuArray<u64> = PerCpuArray::with_max_entries(32, 0);
-
-const DOWNLINK_BASE: u32 = 0;
-const UPLINK_BASE: u32 = 16;
-
-#[inline(always)]
-fn count(base: u32, minor: u32, len: u32) {
-    let index = base + (minor & 0xf);
-    if let Some(slot) = INGRESS_BYTES.get_ptr_mut(index) {
-        unsafe { *slot += u64::from(len) };
-    }
-}
-
 #[inline(always)]
 fn skb(ctx: &TcContext) -> *mut __sk_buff {
     ctx.as_ptr().cast()
@@ -91,7 +71,6 @@ pub fn downlink_egress(ctx: TcContext) -> i32 {
     if let Some(dst) = ipv4_at(&ctx, IPV4_DST_OFFSET) {
         if let Some(minor) = unsafe { DOWNLINK_SLOTS.get(&dst) } {
             unsafe { (*skb(&ctx)).priority = (DOWNLINK_MAJOR << 16) | (*minor & MINOR_MASK) };
-            count(DOWNLINK_BASE, *minor, ctx.len());
         }
     }
     TC_ACT_UNSPEC
@@ -112,7 +91,6 @@ pub fn uplink_egress(ctx: TcContext) -> i32 {
     let mark = unsafe { (*skb(&ctx)).mark };
     if mark & MARK_TAG_MASK == MARK_TAG {
         unsafe { (*skb(&ctx)).priority = (UPLINK_MAJOR << 16) | (mark & MINOR_MASK) };
-        count(UPLINK_BASE, mark & MINOR_MASK, ctx.len());
     }
     TC_ACT_UNSPEC
 }

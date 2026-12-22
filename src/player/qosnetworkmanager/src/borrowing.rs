@@ -1166,14 +1166,18 @@ mod tests {
         );
         // Prime traffic_seen with em1 and em2 idle while be is backlogged so be borrows.
         let mut total = [0u64; 3];
-        let mut step = |c: &mut Controller, t: f64, kbps: [u64; 3], backlog: [u64; 3], drops: [u64; 3]| {
-            let mut map = BTreeMap::new();
-            for i in 0..3 {
-                total[i] += (kbps[i] as f64 * 1_000.0 / 8.0 * 0.25) as u64;
-                map.insert(format!("7b:{}", i + 1), stat(total[i], backlog[i], drops[i]));
-            }
-            c.observe(t0 + Duration::from_secs_f64(t), &map);
-        };
+        let mut step =
+            |c: &mut Controller, t: f64, kbps: [u64; 3], backlog: [u64; 3], drops: [u64; 3]| {
+                let mut map = BTreeMap::new();
+                for i in 0..3 {
+                    total[i] += (kbps[i] as f64 * 1_000.0 / 8.0 * 0.25) as u64;
+                    map.insert(
+                        format!("7b:{}", i + 1),
+                        stat(total[i], backlog[i], drops[i]),
+                    );
+                }
+                c.observe(t0 + Duration::from_secs_f64(t), &map);
+            };
         let mut t = 0.0;
         while t < 3.0 {
             step(&mut c, t, [0, 0, 100], [0, 0, 2000], [0, 0, 0]);

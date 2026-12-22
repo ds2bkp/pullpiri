@@ -269,12 +269,9 @@ impl Lane {
         let counters: BTreeMap<String, u64> =
             stats.iter().map(|(k, v)| (k.clone(), v.bytes)).collect();
         let now = Instant::now();
-        // Pre-shaping inflow (eBPF). None in the CLI fallback or when the map cannot be read: reported as null.
-        let ingress = bpf::ingress_bytes(&r).unwrap_or(None);
         let mut flows = Vec::new();
         for r in self.registrations.values() {
             let class = format!("{h}:{:x}", 1 + self.slots[&r.model_id]);
-            let ingress_bytes = ingress.as_ref().and_then(|m| m.get(&class).copied());
             let kernel = stats.get(&class);
             let bytes = *counters.get(&class).ok_or("Missing QoS class statistics")?;
             let throughput = if let Some((at, old)) = &self.previous {
@@ -287,7 +284,7 @@ impl Lane {
                 None
             };
             flows.push(json!({"model":r.model_id,"direction":r.direction,"wanIp":r.ip.to_string(),"level":r.qos.level,"bytes":bytes,"throughputMbps":throughput,
-                "ingressBytes":ingress_bytes,"lended":kernel.map(|k|k.lended),"borrowed":kernel.map(|k|k.borrowed),
+                "lended":kernel.map(|k|k.lended),"borrowed":kernel.map(|k|k.borrowed),
                 "transmissionObserved":throughput.is_some_and(|v|v>0.0)}));
         }
         self.previous = Some((now, counters));

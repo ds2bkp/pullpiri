@@ -368,9 +368,7 @@ the real bottleneck: when a higher class slows down because of radio loss, HTB c
 - The signals are the kernel class counters (bytes, backlog, drops); application observations are not required. The
   controller state follows the Model, not the class slot, and a ceiling counts as applied only after the kernel read back
   the new value. Only the changed classes are written (in place); a failure falls back to the full plan.
-- The flow snapshot also reports `lended` and `borrowed` (HTB `tc_htb_xstats`) and, with the eBPF classifier, `ingressBytes`
-  (bytes that reach the shaper per class, before HTB). `ingressBytes` is `null` in the fallback. The eBPF map is not reset
-  while the QoS Manager process runs, so `ingressBytes` is a cumulative value: use its growth between two samples.
+- The flow snapshot also reports `lended` and `borrowed` (HTB `tc_htb_xstats`).
 
 ### Preempted floor
 
@@ -464,10 +462,8 @@ through `SO_PRIORITY` (not through the eBPF classifier), `ceil` left open. Emerg
 - The thresholds listed under Adaptive borrowing and the 8 KB/s floor were measured only with the simulator runs above
   (few runs per condition, random capacity sequence); the 8 KB/s floor is not validated on a low-capacity link with many Models.
 - The simulator's own `container/Containerfile` builds the QoS Manager without nightly and `bpf-linker`, so it uses the
-  fallback classifier; the product `containers/Dockerfile` builds the eBPF classifier. The eBPF path was checked with root
-  kernel tests (not run in CI) and with an image built with nightly and `bpf-linker`: three simulator runs (fixed 4G 15 /
-  5G 80 Mbit, PER 3 %, TCP BBR) reported `ebpf-model-wan-ip` (TCX), and the growth of `ingressBytes` was 1.004 to 1.119 times
-  the growth of the HTB class bytes in every class and run (the largest ratio for BestEffort). Packet counts and header
-  accounting were not compared, and CUBIC and other PER values were not run with eBPF.
+  fallback classifier; the product `containers/Dockerfile` builds the eBPF classifier. The eBPF classifier was checked with
+  root kernel tests (not run in CI) and with three simulator runs (fixed 4G 15 / 5G 80 Mbit, PER 3 %, TCP BBR) of an image
+  built with nightly and `bpf-linker`, which reported `ebpf-model-wan-ip` (TCX). CUBIC and other PER values were not run with eBPF.
 - The Burst setting (1 / 5 / 10 ms) was not compared; the kernel RTT through the eBPF path was not measured.
 - The cause of the BBR stall (pacing rate, retransmission timer) was inferred, not observed.
