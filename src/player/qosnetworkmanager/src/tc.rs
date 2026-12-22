@@ -136,21 +136,26 @@ pub(crate) fn unclassified_reserve(direction: Direction, budget: u32) -> u32 {
     }
 }
 // Guaranteed HTB rates per Model class; idle capacity is borrowed by other classes up to their ceil.
-// Represent zero allocation as 1,000 bytes/s without changing TCP windows.
+/// Rate (kbit/s) of a class that has no allocation: 8 KB/s. It is not a guarantee. It keeps a preempted TCP
+/// flow alive (about 5 full-size segments per second) so its congestion control still sees ACKs and can
+/// recover quickly when capacity returns; at 1 KB/s a single segment needs 1.5 s and BBR may stay stuck.
+pub(crate) const PREEMPTED_FLOOR_KBIT: u64 = 64;
+
+// Represent zero allocation as the preempted floor (8 KB/s) without changing TCP windows.
 pub(crate) fn htb_rates(allocations: &[f64], budget: u32) -> Result<Vec<u64>, String> {
     let mut rates: Vec<u64> = allocations
         .iter()
-        .map(|a| ((*a * 1000.0).floor() as u64).max(8))
+        .map(|a| ((*a * 1000.0).floor() as u64).max(PREEMPTED_FLOOR_KBIT))
         .collect();
     let available = u64::from(budget) * 1000;
     let mut excess = (rates.iter().sum::<u64>() + 1).saturating_sub(available);
     for rate in rates.iter_mut().rev() {
-        let reduction = excess.min(rate.saturating_sub(8));
+        let reduction = excess.min(rate.saturating_sub(PREEMPTED_FLOOR_KBIT));
         *rate -= reduction;
         excess -= reduction;
     }
     if excess != 0 {
-        return Err("Budget cannot accommodate the per-flow 1KB/s floors".into());
+        return Err("Budget cannot accommodate the per-flow 8KB/s floors".into());
     }
     // Use only idle approved capacity for packet overhead; never inflate a saturated budget.
     let spare = available.saturating_sub(rates.iter().sum::<u64>() + 1);
@@ -861,9 +866,13 @@ mod tests {
     #[test]
     fn htb_floor_is_budgeted() {
         let rates = htb_rates(&[7.0, 1.0, 0.0, 0.0], 8).unwrap();
-        assert_eq!(rates[2..], [8, 8]);
+        assert_eq!(rates[2..], [PREEMPTED_FLOOR_KBIT, PREEMPTED_FLOOR_KBIT]);
         assert!(rates.iter().sum::<u64>() + 1 <= 8000);
         assert!(htb_rates(&vec![0.0; 126], 1).is_err());
+        // 15 floors of 64 kbit/s (960) still fit the smallest 1 Mbit/s budget, 16 do not.
+        assert!(htb_rates(&vec![0.0; 15], 1).is_ok());
+        assert!(htb_rates(&vec![0.0; 16], 1).is_err());
+        assert_eq!(PREEMPTED_FLOOR_KBIT, 64, "8 KB/s, not 1 KB/s");
     }
     #[test]
     fn policy_cap_follows_target_deadline_need_and_overhead() {
@@ -961,12 +970,12 @@ mod tests {
     fn overhead_uses_only_spare_budget_and_keeps_zero_floor() {
         assert_eq!(
             htb_rates(&[7.0, 15.0, 30.0, 0.0], 87).unwrap(),
-            [7420, 15900, 31800, 8]
+            [7420, 15900, 31800, PREEMPTED_FLOOR_KBIT]
         );
         for budget in 1..=100 {
             let rates = htb_rates(&[7.0, 15.0, 30.0, 0.0], budget).unwrap();
             assert!(rates.iter().sum::<u64>() + 1 <= u64::from(budget) * 1000);
-            assert_eq!(rates[3], 8);
+            assert_eq!(rates[3], PREEMPTED_FLOOR_KBIT);
         }
         let rates = htb_rates(&[7.0, 15.0, 30.0], 52).unwrap();
         assert_eq!(rates, [7000, 15000, 29999]);

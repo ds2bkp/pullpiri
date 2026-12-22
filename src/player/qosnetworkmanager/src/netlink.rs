@@ -29,7 +29,7 @@ const HTB_RATE2QUANTUM: u32 = 10;
 const HTB_BURST_MS: u64 = 5;
 const HTB_BURST_MIN_BYTES: u64 = 3000;
 // Explicit DRR quantum: rate / r2q bounded to one MTU .. 60 kB, so the kernel does not warn about a
-// quantum that is too small (8 kbit/s floors) or too big (fast links).
+// quantum that is too small (64 kbit/s preempted floors) or too big (fast links).
 const HTB_QUANTUM_MIN: u64 = 1500;
 const HTB_QUANTUM_MAX: u64 = 60_000;
 pub(crate) const HTB_DEFAULT_MINOR: u16 = 0x10;
@@ -702,7 +702,8 @@ mod tests {
 
     #[test]
     fn quantum_is_bounded_to_one_mtu_and_sixty_kilobytes() {
-        assert_eq!(htb_quantum(1_000), 1_500); // 8 kbit/s floor: kernel would compute 100 B
+        assert_eq!(htb_quantum(1_000), 1_500); // 8 kbit/s: kernel would compute 100 B
+        assert_eq!(htb_quantum(8_000), 1_500); // 64 kbit/s floor: kernel would compute 800 B
         assert_eq!(htb_quantum(15_000), 1_500);
         assert_eq!(htb_quantum(500_000), 50_000);
         assert_eq!(htb_quantum(875_000), 60_000);

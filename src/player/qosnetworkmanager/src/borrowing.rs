@@ -24,8 +24,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Classes below this rate (kbit/s) are preempted floors: they have nothing to lend.
-const GUARANTEED_MIN_KBIT: u64 = 16;
+/// A class at or below the preempted floor (`tc::PREEMPTED_FLOOR_KBIT`, 8 KB/s) has no allocation: it keeps
+/// a TCP flow alive but has nothing to lend and is not a protected class.
+use crate::tc::PREEMPTED_FLOOR_KBIT;
 /// Usage above the guaranteed rate (kbit/s) that still counts as actively borrowing.
 /// Kept below 100 kbit/s so a recovering adaptive flow (e.g. 0.1 Mbps UDP) is not dropped back to 8 kbit/s.
 const ACTIVE_BORROW_KBIT: f64 = 25.0;
@@ -73,7 +74,7 @@ pub(crate) struct ClassInfo {
 
 impl ClassInfo {
     fn guaranteed(&self) -> bool {
-        self.rate_kbit >= GUARANTEED_MIN_KBIT
+        self.rate_kbit > PREEMPTED_FLOOR_KBIT
     }
 }
 
@@ -191,6 +192,7 @@ impl Controller {
                 }
                 Some((_, mut t)) => {
                     t.ceil_kbit = info.rate_kbit;
+                    t.lending = false;
                     t.hungry_until = hold_until;
                     t.bytes = None;
                     t.drops = 0;
@@ -237,12 +239,15 @@ impl Controller {
                 }
             }
             self.pool_kbit = allowed;
+            self.borrowed_kbit = total;
         }
         self.tracks = tracks;
         self.infos = infos;
         self.budget_kbit = budget_kbit;
         if reset {
             self.last_sample = None;
+            self.pool_kbit = 0;
+            self.borrowed_kbit = 0;
         }
     }
 
@@ -533,8 +538,8 @@ mod tests {
             vec![
                 info("7a:1", 0, 7_000, 7_000),
                 info("7a:2", 1, 8_000, 15_000),
-                info("7a:3", 2, 8, 15_000),
-                info("7a:4", 3, 8, 15_000),
+                info("7a:3", 2, 64, 15_000),
+                info("7a:4", 3, 64, 15_000),
             ],
         );
         (c, t0)
@@ -581,7 +586,7 @@ mod tests {
     #[test]
     fn protected_at_first_and_while_higher_classes_use_their_rate() {
         let (mut c, t0) = setup(Direction::Downlink);
-        assert_eq!(c.ceil("7a:3"), Some(8));
+        assert_eq!(c.ceil("7a:3"), Some(64));
         let mut total = [0u64; 4];
         // Emergency and Realtime run at their rate, lower classes are backlogged: nothing may be borrowed.
         run(
@@ -590,11 +595,11 @@ mod tests {
             &mut total,
             0.0,
             20.0,
-            [7_000, 8_000, 8, 8],
+            [7_000, 8_000, 64, 64],
             [0, 0, 100_000, 100_000],
         );
-        assert_eq!(c.ceil("7a:3"), Some(8));
-        assert_eq!(c.ceil("7a:4"), Some(8));
+        assert_eq!(c.ceil("7a:3"), Some(64));
+        assert_eq!(c.ceil("7a:4"), Some(64));
         assert_eq!(c.state(), "protected");
     }
 
@@ -612,7 +617,7 @@ mod tests {
             [100, 8_000, 800, 800],
             [0, 0, 100_000, 100_000],
         );
-        let lent = c.ceil("7a:3").unwrap() + c.ceil("7a:4").unwrap() - 16;
+        let lent = c.ceil("7a:3").unwrap() + c.ceil("7a:4").unwrap() - 128;
         assert!(lent > 0, "idle Emergency capacity is lent");
         assert!(
             lent <= 7_000 - 1_500,
@@ -631,7 +636,7 @@ mod tests {
                 [0, 0, 100_000, 100_000],
                 0.25,
             );
-            if reclaimed.is_none() && c.ceil("7a:3") == Some(8) && c.ceil("7a:4") == Some(8) {
+            if reclaimed.is_none() && c.ceil("7a:3") == Some(64) && c.ceil("7a:4") == Some(64) {
                 reclaimed = Some(s - 12.0);
             }
             s += 0.25;
@@ -659,7 +664,7 @@ mod tests {
             Some(8_000).map(|r| c.ceil("7a:2").unwrap().max(r))
         );
         // Only Emergency (idle) may lend; Realtime's 8 Mbit stay out of the pool.
-        let lent = c.ceil("7a:3").unwrap() + c.ceil("7a:4").unwrap() - 16;
+        let lent = c.ceil("7a:3").unwrap() + c.ceil("7a:4").unwrap() - 128;
         assert!(lent <= 7_000 - 1_500, "lent {lent}");
     }
 
@@ -686,7 +691,7 @@ mod tests {
             [100, 8_000, 800, 800],
             [0, 0, 100_000, 100_000],
         );
-        let lent = |c: &Controller| c.ceil("7a:3").unwrap() + c.ceil("7a:4").unwrap() - 16;
+        let lent = |c: &Controller| c.ceil("7a:3").unwrap() + c.ceil("7a:4").unwrap() - 128;
         assert_eq!(lent(&down), 0, "Downlink still holds its hold time");
         assert!(lent(&up) > 0, "Uplink already lends");
     }
@@ -704,7 +709,7 @@ mod tests {
             [100, 8_000, 3_000, 3_000],
             [0, 0, 100_000, 100_000],
         );
-        assert!(c.ceil("7a:3").unwrap() > 8);
+        assert!(c.ceil("7a:3").unwrap() > 64);
         assert!(c.ceil("7a:3").unwrap() <= 15_000);
         c.plan(
             t0 + Duration::from_secs(20),
@@ -712,12 +717,12 @@ mod tests {
             vec![
                 info("7a:1", 0, 7_000, 7_000),
                 info("7a:2", 1, 992, 8_000),
-                info("7a:3", 2, 8, 8_000),
-                info("7a:4", 3, 8, 8_000),
+                info("7a:3", 2, 64, 8_000),
+                info("7a:4", 3, 64, 8_000),
             ],
         );
-        assert_eq!(c.ceil("7a:3"), Some(8));
-        assert_eq!(c.ceil("7a:4"), Some(8));
+        assert_eq!(c.ceil("7a:3"), Some(64));
+        assert_eq!(c.ceil("7a:4"), Some(64));
     }
 
     // Saturated TCP-like senders behind HTB: throughput = min(offered, ceil), backlog while offered > ceil.
@@ -821,7 +826,7 @@ mod tests {
     #[test]
     fn slot_reused_by_another_model_starts_protected() {
         let (mut c, t0, _) = borrowing_controller();
-        assert!(c.ceil("7a:3").unwrap() > 8, "the old model borrowed");
+        assert!(c.ceil("7a:3").unwrap() > 64, "the old model borrowed");
         // The Deadline model is removed: BestEffort is compacted into slot 7a:3.
         c.plan(
             t0 + Duration::from_secs(12),
@@ -833,19 +838,19 @@ mod tests {
                     class: "7a:3".into(),
                     model: "m7a:4".into(),
                     rank: 3,
-                    rate_kbit: 8,
+                    rate_kbit: 64,
                     cap_kbit: 15_000,
                 },
             ],
         );
-        assert_eq!(c.ceil("7a:3"), Some(8), "no borrowing state is inherited");
+        assert_eq!(c.ceil("7a:3"), Some(64), "no borrowing state is inherited");
         assert_eq!(c.ceil("7a:4"), None);
     }
 
     #[test]
     fn higher_class_drops_reclaim_lower_borrowing_at_once() {
         let (mut c, t0, mut total) = borrowing_controller();
-        assert!(c.ceil("7a:3").unwrap() > 8);
+        assert!(c.ceil("7a:3").unwrap() > 64);
         let mut drops = 0;
         let mut reclaimed = None;
         let mut s = 12.0;
@@ -858,7 +863,7 @@ mod tests {
                 map.insert(format!("7a:{}", i + 1), stat(total[i], 0, d));
             }
             c.observe(t0 + Duration::from_secs_f64(s), &map);
-            if reclaimed.is_none() && c.ceil("7a:3") == Some(8) && c.ceil("7a:4") == Some(8) {
+            if reclaimed.is_none() && c.ceil("7a:3") == Some(64) && c.ceil("7a:4") == Some(64) {
                 reclaimed = Some(s - 12.0);
             }
             s += 0.25;
@@ -889,8 +894,8 @@ mod tests {
             [3_000, 8_000, 800, 800],
             [0, 0, 100_000, 100_000],
         );
-        assert_eq!(c.ceil("7a:3"), Some(8));
-        assert_eq!(c.ceil("7a:4"), Some(8));
+        assert_eq!(c.ceil("7a:3"), Some(64));
+        assert_eq!(c.ceil("7a:4"), Some(64));
     }
 
     #[test]
@@ -911,13 +916,13 @@ mod tests {
     fn within_radio_jitter_scales_ceiling_without_resetting_hold() {
         let t0 = Instant::now();
         let mut c = Controller::new(Direction::Downlink);
-        // 5G 97 Mbps: Deadline allocated 75M but using only 4M (calm), BestEffort at 8 kbit/s floor.
+        // 5G 97 Mbps: Deadline allocated 75M but using only 4M (calm), BestEffort at 64 kbit/s floor.
         let plan_at = |dl: u64| {
             vec![
                 info("7a:1", 0, 7_000, 7_420),
                 info("7a:2", 1, 15_000, 15_900),
                 info("7a:3", 2, dl, dl),
-                info("7a:4", 3, 8, 31_800),
+                info("7a:4", 3, 64, 31_800),
             ]
         };
         c.plan(t0, 97_000, plan_at(75_000));
@@ -933,25 +938,25 @@ mod tests {
         );
         let before = c.ceil("7a:4").unwrap();
         assert!(before > 2_000, "BestEffort borrowed on 5G: {before}");
-        // 5G jitter: 97 -> 80 Mbps (-17.5%) must scale smoothly, NOT snap to 8 kbit/s.
+        // 5G jitter: 97 -> 80 Mbps (-17.5%) must scale smoothly, NOT snap to 64 kbit/s.
         c.plan(t0 + Duration::from_secs(10), 80_000, plan_at(58_000));
         let scaled = c.ceil("7a:4").unwrap();
         assert!(
             scaled > 1_000 && scaled < before,
             "jitter scales ceil smoothly ({before} -> {scaled})"
         );
-        // Severe handover: 80 -> 15 Mbps (-81%) resets back to protected 8 kbit/s floor.
+        // Severe handover: 80 -> 15 Mbps (-81%) resets back to protected 64 kbit/s floor.
         c.plan(
             t0 + Duration::from_secs(11),
             15_000,
             vec![
                 info("7a:1", 0, 7_000, 7_420),
                 info("7a:2", 1, 7_983, 15_000),
-                info("7a:3", 2, 8, 14_134),
-                info("7a:4", 3, 8, 15_000),
+                info("7a:3", 2, 64, 14_134),
+                info("7a:4", 3, 64, 15_000),
             ],
         );
-        assert_eq!(c.ceil("7a:4"), Some(8));
+        assert_eq!(c.ceil("7a:4"), Some(64));
     }
 
     #[test]
@@ -969,8 +974,8 @@ mod tests {
             [0, 0, 0, 0],
         );
         assert_eq!(c.state(), "protected");
-        assert_eq!(c.ceil("7a:3"), Some(8));
-        assert_eq!(c.ceil("7a:4"), Some(8));
+        assert_eq!(c.ceil("7a:3"), Some(64));
+        assert_eq!(c.ceil("7a:4"), Some(64));
     }
 
     #[test]
@@ -984,26 +989,26 @@ mod tests {
                 info("7a:1", 0, 7_000, 7_420),
                 info("7a:2", 1, 15_000, 15_900),
                 info("7a:3", 2, 58_000, 58_000),
-                info("7a:4", 3, 8, 31_800),
+                info("7a:4", 3, 64, 31_800),
             ],
         );
         let mut total = [0u64; 4];
-        // First 6 s: Deadline calm at 3M, BestEffort pinned at 8 kbit/s with backlog -> opens 1 step (~2 Mbps).
+        // First 6 s: Deadline calm at 3M, BestEffort pinned at 64 kbit/s with backlog -> opens 1 step (~2 Mbps).
         run(
             &mut c,
             t0,
             &mut total,
             0.0,
             6.0,
-            [7_000, 15_000, 3_000, 8],
+            [7_000, 15_000, 3_000, 64],
             [0, 0, 0, 50_000],
         );
         let opened = c.ceil("7a:4").unwrap();
         assert!(opened >= 2_000, "opened first step: {opened}");
-        // Next tick: backlog drains, recovering UDP sends only 100 kbit/s -> must NOT snap back to 8 kbit/s.
+        // Next tick: backlog drains, recovering UDP sends only 100 kbit/s -> must NOT snap back to 64 kbit/s.
         feed(
             &mut c,
-            t0 + Duration::from_secs_f64(6.25),
+            t0 + Duration::from_secs_f64(6.0),
             &mut total,
             [7_000, 15_000, 3_000, 100],
             [0, 0, 0, 0],
@@ -1018,7 +1023,7 @@ mod tests {
         let probe = (opened as f64 * 0.80) as u64;
         feed(
             &mut c,
-            t0 + Duration::from_secs_f64(6.50),
+            t0 + Duration::from_secs_f64(6.25),
             &mut total,
             [7_000, 15_000, 3_000, probe],
             [0, 0, 0, 0],
@@ -1034,19 +1039,19 @@ mod tests {
         vec![
             info("7a:1", 0, 7_000, 7_000),
             info("7a:2", 1, 8_000, 15_000),
-            info("7a:3", 2, 8, 15_000),
-            info("7a:4", 3, 8, 15_000),
+            info("7a:3", 2, 64, 15_000),
+            info("7a:4", 3, 64, 15_000),
         ]
     }
 
     #[test]
     fn a_budget_drop_of_exactly_the_severe_limit_resets_borrowing() {
         let (mut c, t0, _) = borrowing_controller();
-        assert!(c.ceil("7a:3").unwrap() > 8, "the class borrowed");
+        assert!(c.ceil("7a:3").unwrap() > 64, "the class borrowed");
         // 15_000 -> 9_750 is exactly -35 %: the limit is inclusive.
         c.plan(t0 + Duration::from_secs(12), 9_750, same_infos());
-        assert_eq!(c.ceil("7a:3"), Some(8));
-        assert_eq!(c.ceil("7a:4"), Some(8));
+        assert_eq!(c.ceil("7a:3"), Some(64));
+        assert_eq!(c.ceil("7a:4"), Some(64));
     }
 
     #[test]
