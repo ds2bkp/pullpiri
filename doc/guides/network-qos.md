@@ -147,14 +147,15 @@ Delivery losses can increase compensated demand, but not ahead of Emergency or
 Realtime. Extra acceleration is allowed only after other Models' demand is
 met. A completed download releases its demand.
 
-Zero in this table means a payload target, not a strict traffic block: kernel
-maintenance floors can still permit small transfers. These are explanatory
-calculations, not measured performance or completion guarantees.
+Zero in this table means a payload target, not a strict traffic block: a class without
+allocation keeps an HTB rate of 8 KB/s (64 kbit/s) so small transfers can continue. These are
+explanatory calculations, not measured performance or completion guarantees.
 
 ## Usage Notes
 
 Deadline adjusts bandwidth toward a completion deadline, but **completion by the deadline is not guaranteed**.
-A zero allocation retains a TCP maintenance floor rather than blocking all traffic.
+A zero allocation retains a TCP maintenance floor of 8 KB/s (64 kbit/s) per class rather than blocking all traffic.
+The floor is not a guarantee; it only keeps a preempted TCP flow alive (see "Preempted floor" below).
 The current implementation classifies flows by the Model IPv4 WAN IP on one node-local WAN Network. Change QoS
 declarations by terminating and relaunching the Model. Throughput, latency, deadline
 compliance and safety certification are not guaranteed.
@@ -355,11 +356,28 @@ the real bottleneck: when a higher class slows down because of radio loss, HTB c
 
 - Only guaranteed capacity that other classes leave unused for a hold time is lent, minus a safety margin, in QoS level order.
 - A guaranteed class that reaches its rate, is backlogged or drops lends nothing until the hold time has passed again.
-- Lending grows one step per interval; it is withdrawn at once when the higher class is busy again, and a capacity drop of
-  more than 10 % restarts every class at `ceil = rate`.
+- Lending grows one step per interval. It is withdrawn at once when a higher class is busy again (instantaneous usage of at
+  least 70 % of its rate) or drops packets: every lower class then returns to `ceil = rate`.
+- A capacity drop of 35 % or more (for example 5G to 4G) restarts every class at `ceil = rate`. A smaller drop (for example
+  5G 97 to 80 Mbit) keeps the hold times, scales the ceilings down and trims the total lent capacity to the scaled pool at once.
+- On Downlink a class lends only while its usage stays at or below 15 % of its rate (it keeps lending up to 25 %), because
+  a slow but not idle class may be backing off after radio loss. Uplink does not apply this limit.
+- Before any class has carried traffic (start barrier) nothing is lent.
 - Policy caps: the declared `targetBandwidthMbps` plus 6 % packet overhead (the kernel rate counts headers), or the whole budget
   without a target. Deadline may borrow only the rate its deadline needs (`control_mbps` + 6 %) and keeps just its floor once complete.
-- The signals are the kernel class counters (bytes, backlog, drops); application observations are not required.
+- The signals are the kernel class counters (bytes, backlog, drops); application observations are not required. The
+  controller state follows the Model, not the class slot, and a ceiling counts as applied only after the kernel read back
+  the new value. Only the changed classes are written (in place); a failure falls back to the full plan.
+- The flow snapshot also reports `lended` and `borrowed` (HTB `tc_htb_xstats`) and, with the eBPF classifier, `ingressBytes`
+  (bytes that reach the shaper per class, before HTB). `ingressBytes` is `null` in the fallback.
+
+### Preempted floor
+
+A class without allocation (Deadline or BestEffort when capacity is short) is not blocked: its HTB rate is 8 KB/s
+(64 kbit/s, `PREEMPTED_FLOOR_KBIT`). At the former 1 KB/s one full-size segment needed about 1.5 s. In the simulator, a
+TCP BBR Deadline flow that stayed there for about 18 s (4G at the start) stayed near 0 Mbit after capacity returned in some
+runs (see Measurements). The floor is not a guarantee and is not lent: only a class with a rate above the floor is treated as
+guaranteed. With 15 preempted classes the floors use 960 kbit/s, which still fits the smallest 1 Mbit budget.
 
 | | Downlink | Uplink |
 |---|---:|---:|
@@ -367,7 +385,8 @@ the real bottleneck: when a higher class slows down because of radio loss, HTB c
 | Safety margin | 10 % of the budget | 2 % |
 | Step per 250 ms | 2.5 % | 10 % |
 
-These values are initial estimates, not tuned by measurement. The state is reported as `borrowing` (`state`, `poolKbit`,
+These values and the thresholds above (35 % capacity drop, 70 % fast reclaim, 15 / 25 % Downlink idle limit, 75 % headroom
+before the next step) are initial estimates, not tuned by measurement. The state is reported as `borrowing` (`state`, `poolKbit`,
 `borrowedKbit`) in the policy; the former `workConserving` field no longer exists.
 
 ## Measurements (draft)
@@ -390,6 +409,31 @@ The Emergency sender was paused for about 35 s and then resumed; class counters 
 The 1 s values are the sampling resolution. Realtime never exceeded its policy cap (15.9 Mbit).
 The remaining idle capacity is the safety margin, not a limit of the kernel.
 
+### PER 0 / 1 / 3 % through the simulator (Downlink)
+
+One lab host, container image with the CLI fallback classifier. 75 s drive, wireless 4G (8 to 25 Mbit) and 5G (50 to 100 Mbit)
+alternating 4G, 5G, 4G, 5G with 3 s changes. Emergency 7, Realtime 15 and BestEffort 30 are UDP (rate adaptation on);
+Deadline is TCP with 125 MB. The Original branch runs the same workers without QoS. The capacity sequence differs between runs.
+
+Deadline received MB of the QoS branch (125 MB requested), TCP BBR:
+
+| PER | 1 KB/s floor, 2 runs | 8 KB/s floor, 3 runs |
+|---|---|---|
+| 0 % | 57.1, 0.2 | 122.3, 115.1, 123.0 |
+| 1 % | 0.2, 125.0 | 125.0, 106.2, 119.9 |
+| 3 % | 59.8, 125.0 | 119.6, 125.0, 92.6 |
+
+With TCP CUBIC and the 1 KB/s floor (2 runs each) Deadline received 120.8 / 120.7, 51.8 / 54.5 and 25.9 / 29.7 MB for 0 / 1 / 3 %.
+In the BBR runs that stalled, the QoS Manager had given Deadline tens of Mbit of ceiling after the 4G phase, but the flow
+carried almost nothing; the 8 KB/s floor did not reproduce this in 9 runs. A second lab host reported the same stall at 3 %
+PER and its recovery with the 8 KB/s floor, including a fixed 4G 15 / 5G 80 Mbit run and Uplink runs. This is not proof:
+the runs are few, the capacity sequence is random, and the TCP state (congestion window, retransmission timer) of the
+stalled flows was not recorded.
+
+Other classes (same 9 runs): Emergency received more than Original in every run, Realtime in 8 of 9. VideoStream (BestEffort)
+received less than Original in every run (about 72 to 74 % less in all three runs at 3 % PER); this is intended preemption, but its size at
+3 % PER is large. Deadline completed (125 MB) in only 2 of the 9 runs with the 8 KB/s floor, so **completion is not guaranteed**.
+
 ### Static HTB on a veth pair (single run, before the adaptive controller)
 
 `tc` and a UDP sender, 30 Mbit budget (Emergency 7, Realtime 15 offering 25, BestEffort 3 offering 10), classes selected
@@ -404,6 +448,9 @@ through `SO_PRIORITY` (not through the eBPF classifier), `ceil` left open. Emerg
 
 ### Not verified
 
-Wireless loss (TCP back-off) was not reproduced, so the safety margin and hold time are not validated against it.
-Deadline and several classes borrowing at once were not run on the server, RTT was not measured through the eBPF path,
-and no run was repeated. The simulator receivers use one 4G/5G capacity value per run.
+- The thresholds listed under Adaptive borrowing and the 8 KB/s floor were measured only with the simulator runs above
+  (few runs per condition, random capacity sequence); the 8 KB/s floor is not validated on a low-capacity link with many Models.
+- The simulator container image of this lab did not build the eBPF classifier, so the eBPF path (`ingressBytes`) was
+  verified only by root kernel tests (not run in CI), not by the simulator.
+- The Burst setting (1 / 5 / 10 ms) was not compared; the kernel RTT through the eBPF path was not measured.
+- The cause of the BBR stall (pacing rate, retransmission timer) was inferred, not observed.
