@@ -434,6 +434,18 @@ Other classes (same 9 runs): Emergency received more than Original in every run,
 received less than Original in every run (about 72 to 74 % less in all three runs at 3 % PER); this is intended preemption, but its size at
 3 % PER is large. Deadline completed (125 MB) in only 2 of the 9 runs with the 8 KB/s floor, so **completion is not guaranteed**.
 
+Controlled run (fixed 4G 15 Mbit for the first 18 s, then fixed 5G 80 Mbit, PER 3 %, 3 runs each; the 8 KB/s floor image also
+differs from the 1 KB/s image in the guaranteed-class test, so the floor alone is not isolated). Deadline received (QoS, MB):
+
+| TCP | 1 KB/s floor | 8 KB/s floor |
+|---|---|---|
+| BBR | 0.2, 0.2, 0.2 | 119.5, 119.6, 118.2 |
+| CUBIC | 24.0, 27.0, 27.5 | 26.9, 27.3, 27.7 |
+
+With BBR the 1 KB/s floor stalled in all three runs although 5G 80 Mbit was open twice; with the 8 KB/s floor Deadline passed 10 Mbit
+within 10 s after the first 5G phase in all three runs. CUBIC is limited by 3 % PER itself and shows no difference.
+The 8 KB/s floor is the chosen value.
+
 ### Static HTB on a veth pair (single run, before the adaptive controller)
 
 `tc` and a UDP sender, 30 Mbit budget (Emergency 7, Realtime 15 offering 25, BestEffort 3 offering 10), classes selected
