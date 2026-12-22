@@ -360,7 +360,8 @@ HTB는 다른 class가 쓰지 않는 대역폭을 `ceil`까지 빌려 쓸 수 �
   아니라 Model을 따라가고, ceil은 커널이 새 값을 되읽어 확인한 뒤에야 적용된 것으로 봅니다. 바뀐 class만 제자리에서 쓰며,
   실패하면 전체 계획을 다시 적용합니다.
 - flow 스냅샷에는 `lended`, `borrowed`(HTB `tc_htb_xstats`)와, eBPF 분류기를 쓸 때 `ingressBytes`(HTB 앞에서 class마다
-  셰이퍼에 닿는 바이트)도 보고합니다. 대체 경로에서는 `ingressBytes`가 `null`입니다.
+  셰이퍼에 닿는 바이트)도 보고합니다. 대체 경로에서는 `ingressBytes`가 `null`입니다. eBPF 맵은 QoS Manager 프로세스가 살아 있는
+  동안 리셋되지 않으므로 `ingressBytes`는 누적값입니다. 두 샘플 사이의 증가량을 사용하세요.
 
 ### 선점 하한
 
@@ -452,7 +453,10 @@ eBPF 분류기가 아니라 `SO_PRIORITY`로 골랐으며 `ceil`을 열어 둔 �
 
 - 적응형 대여 절의 임계값과 8 KB/s 하한은 위 시뮬레이터 실행에서만 측정했습니다(조건당 실행이 적고 용량 순서가 무작위).
   Model이 많은 저용량 링크에서는 8 KB/s 하한을 검증하지 못했습니다.
-- 이 실험실의 시뮬레이터 컨테이너 이미지는 eBPF 분류기를 빌드하지 않아, eBPF 경로(`ingressBytes`)는 시뮬레이터가 아니라
-  root 커널 테스트(CI에서는 실행하지 않음)로만 확인했습니다.
+- 시뮬레이터 자체의 `container/Containerfile`은 nightly와 `bpf-linker` 없이 QoS Manager를 빌드해 대체 분류기를 쓰고, 제품의
+  `containers/Dockerfile`은 eBPF 분류기를 빌드합니다. eBPF 경로는 root 커널 테스트(CI에서는 실행하지 않음)와, nightly와
+  `bpf-linker`로 빌드한 이미지로 확인했습니다. 시뮬레이터 3회(4G 15 / 5G 80 Mbit 고정, PER 3 %, TCP BBR)에서
+  `ebpf-model-wan-ip`(TCX)가 보고되었고, 모든 class와 실행에서 `ingressBytes` 증가량이 HTB class bytes 증가량의 1.004~1.119배였습니다
+  (BestEffort가 가장 큼). 패킷 수와 헤더 계산은 비교하지 않았고, CUBIC과 다른 PER 값은 eBPF로 실행하지 않았습니다.
 - Burst(1 / 5 / 10 ms)는 비교하지 않았고, eBPF 경로를 거친 커널 RTT도 측정하지 못했습니다.
 - BBR 정체의 원인(pacing rate, 재전송 타이머)은 관측한 것이 아니라 추정입니다.
