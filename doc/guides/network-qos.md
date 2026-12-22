@@ -375,8 +375,10 @@ the real bottleneck: when a higher class slows down because of radio loss, HTB c
 A class without allocation (Deadline or BestEffort when capacity is short) is not blocked: its HTB rate is 8 KB/s
 (64 kbit/s, `PREEMPTED_FLOOR_KBIT`). At the former 1 KB/s one full-size segment needed about 1.5 s. In the simulator, a
 TCP BBR Deadline flow that stayed there for about 18 s (4G at the start) stayed near 0 Mbit after capacity returned in some
-runs (see Measurements). The floor is not a guarantee and is not lent: only a class with a rate above the floor is treated as
-guaranteed. With 15 preempted classes the floors use 960 kbit/s, which still fits the smallest 1 Mbit budget.
+runs (see Measurements). The floor is not a guarantee and is not lent. Whether a class is guaranteed does not depend on its
+kernel rate: the Manager passes `guaranteed = allocated_mbps > 0` per class, so a protected class that a tight budget trims
+down to the floor rate is still protected. With 15 preempted classes the floors use 960 kbit/s, which still fits the smallest
+1 Mbit budget; on such a link with many Models the floors take most of the budget (see Not verified).
 
 | | Downlink | Uplink |
 |---|---:|---:|
@@ -460,10 +462,15 @@ through `SO_PRIORITY` (not through the eBPF classifier), `ceil` left open. Emerg
 ### Not verified
 
 - The thresholds listed under Adaptive borrowing and the 8 KB/s floor were measured only with the simulator runs above
-  (few runs per condition, random capacity sequence); the 8 KB/s floor is not validated on a low-capacity link with many Models.
+  (few runs per condition, random capacity sequence). A second lab host reported that on a 1 Mbit budget with 15 Models the 14
+  preempted floors (896 kbit/s) leave an Emergency class only about 103 kbit/s (about 90 % less than allocated); with 4 to 8
+  Models and 5 Mbit or more the effect was below about 11 %. This was not measured here, and a dynamic floor was not implemented.
 - The simulator's own `container/Containerfile` builds the QoS Manager without nightly and `bpf-linker`, so it uses the
   fallback classifier; the product `containers/Dockerfile` builds the eBPF classifier. The eBPF classifier was checked with
   root kernel tests (not run in CI) and with three simulator runs (fixed 4G 15 / 5G 80 Mbit, PER 3 %, TCP BBR) of an image
   built with nightly and `bpf-linker`, which reported `ebpf-model-wan-ip` (TCX). CUBIC and other PER values were not run with eBPF.
 - The Burst setting (1 / 5 / 10 ms) was not compared; the kernel RTT through the eBPF path was not measured.
-- The cause of the BBR stall (pacing rate, retransmission timer) was inferred, not observed.
+- The cause of the BBR stall was not observed on this host. A second lab host recorded `ss -ti` of the stalled flows: with the
+  1 KB/s floor the BBR pacing rate stayed at about 7.5 kbit/s for the rest of the run, with the 8 KB/s floor it left that state
+  after about 8 s. That matches the explanation (the bandwidth-probing cycle takes about eight times longer at the lower floor),
+  but it comes from few runs on another host.

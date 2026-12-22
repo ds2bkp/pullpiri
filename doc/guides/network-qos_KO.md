@@ -366,8 +366,9 @@ HTB는 다른 class가 쓰지 않는 대역폭을 `ceil`까지 빌려 쓸 수 �
 할당이 없는 class(용량이 모자랄 때의 Deadline, BestEffort)도 막지 않고 HTB rate를 8 KB/s(64 kbit/s,
 `PREEMPTED_FLOOR_KBIT`)로 둡니다. 예전 1 KB/s에서는 MSS 크기 세그먼트 하나에 약 1.5초가 걸렸습니다. 시뮬레이터에서
 TCP BBR Deadline 흐름이 이 값에 약 18초(시작 4G 구간) 머문 뒤, 용량이 돌아와도 일부 실행에서 0 Mbit 근처에 머물렀습니다
-(측정 결과 참고). 하한은 보장이 아니며 빌려 주지도 않습니다. rate가 하한보다 큰 class만 보장 class로 봅니다. 선점 class가
-15개이면 하한이 960 kbit/s를 쓰고, 가장 작은 예산인 1 Mbit에도 들어갑니다.
+(측정 결과 참고). 하한은 보장이 아니며 빌려 주지도 않습니다. rate가 하한이어도 보장 여부는 커널 rate로 정하지 않습니다. Manager가 class마다 `guaranteed = allocated_mbps > 0`을 넘기므로, 빠듯한
+예산 때문에 하한 rate까지 줄어든 보호 대상 class도 계속 보호됩니다. 선점 class가 15개이면 하한이 960 kbit/s를 쓰고, 가장 작은
+예산인 1 Mbit에도 들어갑니다. 다만 그런 링크에 Model이 많으면 하한이 예산 대부분을 차지합니다("확인하지 못한 것" 참고).
 
 | | Downlink | Uplink |
 |---|---:|---:|
@@ -450,10 +451,14 @@ eBPF 분류기가 아니라 `SO_PRIORITY`로 골랐으며 `ceil`을 열어 둔 �
 ### 확인하지 못한 것
 
 - 적응형 대여 절의 임계값과 8 KB/s 하한은 위 시뮬레이터 실행에서만 측정했습니다(조건당 실행이 적고 용량 순서가 무작위).
-  Model이 많은 저용량 링크에서는 8 KB/s 하한을 검증하지 못했습니다.
+  두 번째 실험실 호스트는 1 Mbit 예산에 Model 15개이면 선점 하한 14개(896 kbit/s) 때문에 Emergency class가 할당의 약 90 %가
+  줄어든 약 103 kbit/s만 받는다고 보고했습니다. Model 4~8개에 5 Mbit 이상이면 영향이 약 11 % 이하였습니다. 여기서는 측정하지
+  않았고, 동적 하한은 구현하지 않았습니다.
 - 시뮬레이터 자체의 `container/Containerfile`은 nightly와 `bpf-linker` 없이 QoS Manager를 빌드해 대체 분류기를 쓰고, 제품의
   `containers/Dockerfile`은 eBPF 분류기를 빌드합니다. eBPF 분류기는 root 커널 테스트(CI에서는 실행하지 않음)와, nightly와
   `bpf-linker`로 빌드한 이미지의 시뮬레이터 3회(4G 15 / 5G 80 Mbit 고정, PER 3 %, TCP BBR)로 확인했고, 이때
   `ebpf-model-wan-ip`(TCX)가 보고되었습니다. CUBIC과 다른 PER 값은 eBPF로 실행하지 않았습니다.
 - Burst(1 / 5 / 10 ms)는 비교하지 않았고, eBPF 경로를 거친 커널 RTT도 측정하지 못했습니다.
-- BBR 정체의 원인(pacing rate, 재전송 타이머)은 관측한 것이 아니라 추정입니다.
+- BBR 정체의 원인은 이 호스트에서 관측하지 못했습니다. 두 번째 실험실 호스트가 정체된 흐름의 `ss -ti`를 기록했는데, 하한 1 KB/s에서는
+  BBR pacing rate가 실행이 끝날 때까지 약 7.5 kbit/s에 머물렀고 하한 8 KB/s에서는 약 8초 뒤 그 상태를 벗어났습니다. 낮은 하한에서
+  대역폭 탐색 주기가 약 8배 길어진다는 설명과 맞지만, 다른 호스트에서 적은 실행으로 얻은 값입니다.
